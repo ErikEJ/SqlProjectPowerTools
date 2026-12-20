@@ -112,8 +112,8 @@ public static class ProjectUpdateApplier
                     EnsureBytes(stream, file.Before.Value, destination);
                     stream.Dispose();
                     streams.Remove(destination);
-                    applied.Add(file);
                     File.Delete(destination);
+                    applied.Add(file);
                 }
                 else
                 {
