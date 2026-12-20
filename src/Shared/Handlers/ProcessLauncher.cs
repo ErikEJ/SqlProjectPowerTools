@@ -5,6 +5,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
 using DacFXToolLib.Common;
@@ -81,6 +82,14 @@ internal sealed class ProcessLauncher
 
         return filePath;
     }
+
+    public async Task<string> GetProjectUpdatePreviewAsync(string projectPath, string configuration, string platform, string connectionString)
+    {
+        var arguments = "projectpreview " + Quote(projectPath) + " " + Quote(configuration) + " " + Quote(platform);
+        return await RunProjectUpdateAsync(arguments, connectionString);
+    }
+
+    public async Task<string> ApplyProjectUpdateAsync(string previewPath, string connectionString) => await RunProjectUpdateAsync("projectapply " + Quote(previewPath), connectionString);
 
     public async Task<string> GetDatabaseSettingsAsync(string connectionString, bool useDbScopedConfigOnOffWorkaround)
     {
@@ -171,7 +180,16 @@ internal sealed class ProcessLauncher
         return "\"" + escaped + "\"";
     }
 
-    private static async Task<string> RunProcessAsync(ProcessStartInfo startInfo) => await ExternalProcessLauncher.RunProcessAsync(startInfo);
+    private static async Task<string> RunProcessAsync(ProcessStartInfo startInfo)
+        => await ExternalProcessLauncher.RunProcessAsync(startInfo);
+
+    private async Task<string> RunProjectUpdateAsync(string arguments, string connectionString)
+    {
+        var startInfo = await CreateStartInfoAsync(arguments);
+        startInfo.EnvironmentVariables[ProjectUpdatePreview.ConnectionEnvironmentVariable] = connectionString;
+        var output = await RunProcessAsync(startInfo);
+        return ResultDeserializer.BuildDiagramResult(output);
+    }
 
     private async Task<string> GetDiagramInternalAsync(string arguments)
     {
@@ -248,24 +266,36 @@ internal sealed class ProcessLauncher
         Debug.Assert(toDir != null, nameof(toDir) + " != null");
 
         var fullPath = Path.Combine(toDir, exeName);
-
-        if (Directory.Exists(toDir)
-            && File.Exists(fullPath)
-            && Directory.EnumerateFiles(toDir, "*", SearchOption.TopDirectoryOnly).Count() >= 97)
+        var zipPath = Path.Combine(fromDir, zipName);
+        var markerPath = Path.Combine(toDir, ".archive-sha256");
+        string archiveHash;
+        using (var hash = SHA256.Create())
+        using (var stream = File.OpenRead(zipPath))
         {
-            return fullPath;
+            archiveHash = BitConverter.ToString(hash.ComputeHash(stream));
         }
 
-        if (Directory.Exists(toDir))
+        using (var archive = ZipFile.OpenRead(zipPath))
         {
-            Directory.Delete(toDir, true);
-        }
+            if (File.Exists(fullPath) && File.Exists(markerPath)
+                && File.ReadAllText(markerPath) == archiveHash
+                && archive.Entries.Where(entry => !string.IsNullOrEmpty(entry.Name)).All(entry =>
+                {
+                    var extracted = new FileInfo(Path.Combine(toDir, entry.FullName));
+                    return extracted.Exists && extracted.Length == entry.Length;
+                }))
+            {
+                return fullPath;
+            }
 
-        Directory.CreateDirectory(toDir);
+            if (Directory.Exists(toDir))
+            {
+                Directory.Delete(toDir, true);
+            }
 
-        using (var archive = ZipFile.Open(Path.Combine(fromDir, zipName), ZipArchiveMode.Read))
-        {
+            Directory.CreateDirectory(toDir);
             archive.ExtractToDirectory(toDir, true);
+            File.WriteAllText(markerPath, archiveHash);
         }
 
         var dirs = Directory.GetDirectories(Path.GetTempPath(), toolRoot + "*");

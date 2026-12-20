@@ -7,6 +7,7 @@ using DacFXToolLib.Common;
 using DacFXToolLib.Dab;
 using DacFXToolLib.Pipelines;
 using Microsoft.SqlServer.Dac;
+using Microsoft.SqlServer.Dac.Compare;
 
 [assembly: CLSCompliant(true)]
 [assembly: SuppressMessage("Reliability", "CA2007:Consider calling ConfigureAwait on the awaited task", Justification = "Reviewed")]
@@ -236,6 +237,35 @@ internal static class Program
                     return 0;
                 }
 
+                if (args.Length == 4 && args[0] == "projectpreview")
+                {
+                    var connection = GetProjectUpdateConnection();
+                    var preview = await ProjectUpdateService.PreviewAsync(args[1], args[2], args[3], () => new SchemaCompareDatabaseEndpoint(connection));
+                    var path = await WriteProjectUpdateResultAsync(preview);
+                    await Console.Out.WriteLineAsync("Result:");
+                    await Console.Out.WriteLineAsync(path);
+                    return 0;
+                }
+
+                if (args.Length == 2 && args[0] == "projectapply")
+                {
+                    var preview = JsonSerializer.Deserialize<ProjectUpdatePreview>(await File.ReadAllTextAsync(args[1]))
+                        ?? throw new InvalidOperationException("The project update preview is invalid.");
+                    var connection = GetProjectUpdateConnection();
+                    var appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                    if (string.IsNullOrEmpty(appData))
+                    {
+                        throw new InvalidOperationException("Unable to locate the local application data directory for backups.");
+                    }
+
+                    var backupRoot = Path.Combine(appData, "SqlProjectPowerTools", "ProjectUpdateBackups");
+                    var result = await ProjectUpdateApplier.ApplyAsync(preview, () => new SchemaCompareDatabaseEndpoint(connection), backupRoot);
+                    var path = await WriteProjectUpdateResultAsync(result);
+                    await Console.Out.WriteLineAsync("Result:");
+                    await Console.Out.WriteLineAsync(path);
+                    return 0;
+                }
+
                 // getrules "<SqlServerVersion>"
                 // getrules "<SqlServerVersion>" "<rulesExpression>"
                 if ((args.Length == 2 || args.Length == 3)
@@ -320,5 +350,21 @@ internal static class Program
             return 1;
         }
 #pragma warning restore CA1031 // Do not catch general exception types
+    }
+
+    private static string GetProjectUpdateConnection()
+    {
+        var connection = Environment.GetEnvironmentVariable(ProjectUpdatePreview.ConnectionEnvironmentVariable);
+        return string.IsNullOrWhiteSpace(connection)
+            ? throw new InvalidOperationException("A database connection is required for project update.")
+            : connection;
+    }
+
+    private static async Task<string> WriteProjectUpdateResultAsync<T>(T result)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"SqlProjUpdate_{Guid.NewGuid():N}.json");
+        await using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        await JsonSerializer.SerializeAsync(stream, result);
+        return path;
     }
 }

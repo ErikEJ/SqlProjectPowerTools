@@ -1,0 +1,245 @@
+using DacFXToolLib.Common;
+using Microsoft.SqlServer.Dac;
+using Microsoft.SqlServer.Dac.Compare;
+
+namespace DacFXToolLib;
+
+/// <summary>
+/// Computes project file changes in a temporary copy without modifying the project.
+/// </summary>
+public static class StagedProjectComparison
+{
+    public static StagedProjectComparisonResult Compare(
+        Func<SchemaCompareEndpoint> sourceFactory,
+        string projectPath,
+        IReadOnlyCollection<string> sourceFiles,
+        string schemaProvider)
+    {
+        ArgumentNullException.ThrowIfNull(sourceFactory);
+        ArgumentException.ThrowIfNullOrWhiteSpace(projectPath);
+        ArgumentNullException.ThrowIfNull(sourceFiles);
+        ArgumentException.ThrowIfNullOrWhiteSpace(schemaProvider);
+
+        projectPath = Path.GetFullPath(projectPath);
+        var projectDirectory = Path.GetDirectoryName(projectPath)
+            ?? throw new ArgumentException("The project path has no parent directory.", nameof(projectPath));
+        for (var directory = new DirectoryInfo(projectDirectory); directory != null; directory = directory.Parent)
+        {
+            if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new InvalidOperationException($"Symbolic links and junctions are not supported: {directory.FullName}");
+            }
+        }
+
+        GetSafeRelativePath(projectDirectory, projectPath);
+        var stagingDirectory = Path.Combine(Path.GetTempPath(), $"SqlProjectCompare_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stagingDirectory);
+
+        try
+        {
+            var stagedProject = Path.Combine(stagingDirectory, Path.GetFileName(projectPath));
+            File.Copy(projectPath, stagedProject);
+            var originals = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            var stagedFiles = new List<string>();
+
+            foreach (var file in sourceFiles)
+            {
+                var relativePath = GetSafeRelativePath(projectDirectory, file);
+                if (!string.Equals(Path.GetExtension(relativePath), ".sql", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"Project input is not a SQL file: {file}");
+                }
+
+                var bytes = File.ReadAllBytes(file);
+                if (!originals.TryAdd(relativePath, bytes))
+                {
+                    throw new InvalidOperationException($"Duplicate project input: {relativePath}");
+                }
+
+                var stagedFile = Path.Combine(stagingDirectory, relativePath);
+                Directory.CreateDirectory(Path.GetDirectoryName(stagedFile)!);
+                File.WriteAllBytes(stagedFile, bytes);
+                stagedFiles.Add(stagedFile);
+            }
+
+            var target = new SchemaCompareProjectEndpoint(stagedProject, stagedFiles.ToArray(), schemaProvider);
+            var comparison = new SchemaComparison(sourceFactory(), target);
+            comparison.Options.IgnorePermissions = true;
+            comparison.Options.DropObjectsNotInSource = true;
+            var result = comparison.Compare();
+            if (!result.IsValid)
+            {
+                throw new InvalidOperationException($"Schema comparison failed: {string.Join(Environment.NewLine, result.GetErrors())}");
+            }
+
+            var differences = new List<SchemaDifferenceModel>();
+            foreach (var difference in result.Differences)
+            {
+                ValidateDifferenceNames(difference);
+                var sourceName = difference.SourceObject?.Name?.ToString() ?? string.Empty;
+                var targetName = difference.TargetObject?.Name?.ToString() ?? string.Empty;
+
+                differences.Add(new SchemaDifferenceModel
+                {
+                    Name = difference.Name,
+                    ObjectType = difference.SourceObject?.ObjectType?.Name ?? difference.TargetObject?.ObjectType?.Name ?? "Unknown",
+                    DifferenceType = difference.DifferenceType.ToString(),
+                    UpdateAction = difference.UpdateAction.ToString(),
+                    SourceObjectName = sourceName,
+                    TargetObjectName = targetName,
+                    SourceScript = result.GetDiffEntrySourceScript(difference) ?? string.Empty,
+                    TargetScript = result.GetDiffEntryTargetScript(difference) ?? string.Empty,
+                });
+            }
+
+            if (!result.IsEqual)
+            {
+                var publish = result.PublishChangesToProject(stagingDirectory, DacExtractTarget.SchemaObjectType);
+                if (!publish.Success)
+                {
+                    throw new InvalidOperationException($"Could not stage project changes: {publish.ErrorMessage}");
+                }
+            }
+
+            var staged = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                if (!File.ReadAllBytes(stagedProject).AsSpan().SequenceEqual(File.ReadAllBytes(projectPath)))
+                {
+                    throw new InvalidOperationException("DacFx unexpectedly modified the staged project file.");
+                }
+
+                staged.Clear();
+                foreach (var file in Directory.EnumerateFiles(stagingDirectory, "*", SearchOption.AllDirectories))
+                {
+                    if (string.Equals(file, stagedProject, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    var relativePath = GetSafeRelativePath(stagingDirectory, file);
+                    if (!string.Equals(Path.GetExtension(relativePath), ".sql", StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException($"Unexpected staged file: {relativePath}");
+                    }
+
+                    staged.Add(relativePath, File.ReadAllBytes(file));
+                }
+
+                var stagedTarget = new SchemaCompareProjectEndpoint(
+                    stagedProject,
+                    staged.Keys.Select(path => Path.Combine(stagingDirectory, path)).ToArray(),
+                    schemaProvider);
+                var verification = new SchemaComparison(sourceFactory(), stagedTarget);
+                verification.Options.IgnorePermissions = true;
+                verification.Options.DropObjectsNotInSource = true;
+                var verifiedResult = verification.Compare();
+                if (!verifiedResult.IsValid)
+                {
+                    throw new InvalidOperationException($"Could not verify the staged project: {string.Join(Environment.NewLine, verifiedResult.GetErrors())}");
+                }
+
+                if (verifiedResult.IsEqual)
+                {
+                    break;
+                }
+
+                if (attempt != 0)
+                {
+                    throw new InvalidOperationException("The staged project does not match the source schema after publishing.");
+                }
+
+                foreach (var difference in verifiedResult.Differences)
+                {
+                    ValidateDifferenceNames(difference);
+                }
+
+                // DacFx can emit duplicate foreign keys on the first publish; let it reconcile once more.
+                var retry = verifiedResult.PublishChangesToProject(stagingDirectory, DacExtractTarget.SchemaObjectType);
+                if (!retry.Success)
+                {
+                    throw new InvalidOperationException($"Could not reconcile staged project changes: {retry.ErrorMessage}");
+                }
+            }
+
+            var changes = new List<StagedProjectFileChange>();
+            foreach (var relativePath in originals.Keys.Union(staged.Keys, StringComparer.OrdinalIgnoreCase).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+            {
+                originals.TryGetValue(relativePath, out var before);
+                staged.TryGetValue(relativePath, out var after);
+                if (before != null && after != null && before.AsSpan().SequenceEqual(after))
+                {
+                    continue;
+                }
+
+                var destination = Path.Combine(projectDirectory, relativePath);
+                GetSafeRelativePath(projectDirectory, destination);
+                if (before == null && (File.Exists(destination) || Directory.Exists(destination)))
+                {
+                    throw new InvalidOperationException($"A generated file would overwrite an existing path: {relativePath}");
+                }
+
+                changes.Add(new StagedProjectFileChange(
+                    relativePath,
+                    before == null ? (ReadOnlyMemory<byte>?)null : new ReadOnlyMemory<byte>(before),
+                    after == null ? (ReadOnlyMemory<byte>?)null : new ReadOnlyMemory<byte>(after)));
+            }
+
+            return new StagedProjectComparisonResult(differences, changes);
+        }
+        finally
+        {
+            Directory.Delete(stagingDirectory, true);
+        }
+    }
+
+    private static void ValidateDifferenceNames(SchemaDifference difference)
+    {
+        var sourceName = difference.SourceObject?.Name?.ToString() ?? string.Empty;
+        var targetName = difference.TargetObject?.Name?.ToString() ?? string.Empty;
+        if (ContainsUnsafePathCharacters(sourceName) || ContainsUnsafePathCharacters(targetName))
+        {
+            throw new InvalidOperationException("A schema object name contains path characters that cannot be safely published.");
+        }
+
+        foreach (var child in difference.Children)
+        {
+            ValidateDifferenceNames(child);
+        }
+    }
+
+    private static bool ContainsUnsafePathCharacters(string name) =>
+        name.Contains('/', StringComparison.Ordinal) || name.Contains('\\', StringComparison.Ordinal)
+        || name.Contains(':', StringComparison.Ordinal) || name.Contains("..", StringComparison.Ordinal);
+
+    internal static string GetSafeRelativePath(string directory, string file)
+    {
+        var fullPath = Path.GetFullPath(file);
+        var relativePath = Path.GetRelativePath(directory, fullPath);
+        if (Path.IsPathRooted(relativePath)
+            || relativePath.Equals("..", StringComparison.Ordinal)
+            || relativePath.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"Path is outside the project directory: {file}");
+        }
+
+        var current = directory;
+        var components = relativePath.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        for (var index = 0; index < components.Length; index++)
+        {
+            current = Path.Combine(current, components[index]);
+            if ((File.Exists(current) || Directory.Exists(current))
+                && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new InvalidOperationException($"Symbolic links and junctions are not supported: {current}");
+            }
+
+            if (index < components.Length - 1 && File.Exists(current))
+            {
+                throw new InvalidOperationException($"A project path has a file where a directory is required: {current}");
+            }
+        }
+
+        return relativePath;
+    }
+}

@@ -1,0 +1,187 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
+using Microsoft.SqlServer.Dac.Compare;
+
+namespace DacFXToolLib.Tests;
+
+public sealed class ProjectUpdateServiceTests : IDisposable
+{
+    private const string Provider = "Microsoft.Data.Tools.Schema.Sql.Sql170DatabaseSchemaProvider";
+    private readonly string root = Path.Combine(Path.GetTempPath(), $"ProjectUpdateServiceTests_{Guid.NewGuid():N}");
+
+    [Fact]
+    public async Task VerifyAsync_RejectsChangesToUnchangedSqlInput()
+    {
+        var source = CreateProject("source");
+        var target = CreateProject("target");
+        Write(source, "First.sql", "CREATE TABLE dbo.First (Id int, Added int);");
+        Write(target, "First.sql", "CREATE TABLE dbo.First (Id int);");
+        Write(source, "Other.sql", "CREATE TABLE dbo.Other (Id int);");
+        Write(target, "Other.sql", "CREATE TABLE dbo.Other (Id int);");
+        var endpoint = () => Endpoint(source);
+        var preview = await ProjectUpdateService.PreviewAsync(Path.Combine(target, "Project.csproj"), "Debug", "AnyCPU", endpoint);
+        await File.AppendAllTextAsync(Path.Combine(target, "Other.sql"), "\n-- changed after preview");
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => ProjectUpdateService.VerifyAsync(preview, endpoint));
+
+        Assert.Contains("changed after the preview", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("Added", await File.ReadAllTextAsync(Path.Combine(target, "First.sql")), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task VerifyAsync_RejectsChangesToSourceSchema()
+    {
+        var source = CreateProject("source");
+        var target = CreateProject("target");
+        Write(source, "First.sql", "CREATE TABLE dbo.First (Id int, Added int);");
+        var original = "CREATE TABLE dbo.First (Id int);";
+        Write(target, "First.sql", original);
+        var endpoint = () => Endpoint(source);
+        var preview = await ProjectUpdateService.PreviewAsync(Path.Combine(target, "Project.csproj"), "Debug", "AnyCPU", endpoint);
+        Write(source, "First.sql", "CREATE TABLE dbo.First (Id int, Different int);");
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => ProjectUpdateService.VerifyAsync(preview, endpoint));
+
+        Assert.Contains("changed after the preview", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(original, await File.ReadAllTextAsync(Path.Combine(target, "First.sql")));
+    }
+
+    [Fact]
+    public async Task VerifyAsync_ReturnsTheApprovedStagedFilesWhenNothingChanges()
+    {
+        var source = CreateProject("source");
+        var target = CreateProject("target");
+        Write(source, "First.sql", "CREATE TABLE dbo.First (Id int, Added int);");
+        Write(target, "First.sql", "CREATE TABLE dbo.First (Id int);");
+        var endpoint = () => Endpoint(source);
+        var preview = await ProjectUpdateService.PreviewAsync(Path.Combine(target, "Project.csproj"), "Debug", "AnyCPU", endpoint);
+
+        var staged = await ProjectUpdateService.VerifyAsync(preview, endpoint);
+
+        Assert.Single(staged.Files);
+        Assert.Equal("Change", Assert.Single(preview.Files).Action);
+        Assert.DoesNotContain("Added", await File.ReadAllTextAsync(Path.Combine(target, "First.sql")), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ApplyAsync_WritesApprovedFilesAndKeepsOriginalsInBackup()
+    {
+        var source = CreateProject("source");
+        var target = CreateProject("target");
+        Write(source, "First.sql", "CREATE TABLE dbo.First (Id int, Added int);");
+        Write(source, "NewTable.sql", "CREATE TABLE dbo.NewTable (Id int);");
+        var original = "CREATE TABLE dbo.First (Id int);";
+        var obsolete = "CREATE TABLE dbo.Obsolete (Id int);";
+        Write(target, "First.sql", original);
+        Write(target, "Obsolete.sql", obsolete);
+        var endpoint = () => Endpoint(source);
+        var preview = await ProjectUpdateService.PreviewAsync(Path.Combine(target, "Project.csproj"), "Debug", "AnyCPU", endpoint);
+
+        var result = await ProjectUpdateApplier.ApplyAsync(preview, endpoint, Path.Combine(root, "backups"));
+
+        Assert.Contains("Added", await File.ReadAllTextAsync(Path.Combine(target, "First.sql")), StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(target, "dbo", "Tables", "NewTable.sql")));
+        Assert.False(File.Exists(Path.Combine(target, "Obsolete.sql")));
+        Assert.Equal(original, await File.ReadAllTextAsync(Path.Combine(result.BackupDirectory, "Files", "First.sql")));
+        Assert.Equal(obsolete, await File.ReadAllTextAsync(Path.Combine(result.BackupDirectory, "Files", "Obsolete.sql")));
+        Assert.True(File.Exists(Path.Combine(result.BackupDirectory, "manifest.json")));
+    }
+
+    [WindowsFact]
+    public async Task ApplyAsync_RestoresCompletedChangesWhenALaterWriteFails()
+    {
+        var source = CreateProject("source");
+        var target = CreateProject("target");
+        Write(source, "First.sql", "CREATE TABLE dbo.First (Id int, Added int);");
+        Write(source, "Schema.sql", "CREATE SCHEMA zblocker;");
+        Write(source, "NewTable.sql", "CREATE TABLE zblocker.NewTable (Id int);");
+        var original = "CREATE TABLE dbo.First (Id int);";
+        var obsolete = "CREATE TABLE dbo.Obsolete (Id int);";
+        Write(target, "First.sql", original);
+        Write(target, "Obsolete.sql", obsolete);
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new PlatformNotSupportedException("This test uses Windows directory permissions.");
+        }
+
+        var blockedDirectory = Directory.CreateDirectory(Path.Combine(target, "zblocker"));
+        var originalSecurity = blockedDirectory.GetAccessControl();
+        var deniedSecurity = blockedDirectory.GetAccessControl();
+        var user = WindowsIdentity.GetCurrent().User ?? throw new InvalidOperationException("Unable to identify the current Windows user.");
+        deniedSecurity.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.CreateDirectories, AccessControlType.Deny));
+        var endpoint = () => Endpoint(source);
+        var backupRoot = Path.Combine(root, "backups");
+        var preview = await ProjectUpdateService.PreviewAsync(Path.Combine(target, "Project.csproj"), "Debug", "AnyCPU", endpoint);
+
+        try
+        {
+            blockedDirectory.SetAccessControl(deniedSecurity);
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => ProjectUpdateApplier.ApplyAsync(preview, endpoint, backupRoot));
+
+            Assert.Contains("restored", exception.Message, StringComparison.Ordinal);
+            Assert.Equal(original, await File.ReadAllTextAsync(Path.Combine(target, "First.sql")));
+            Assert.Equal(obsolete, await File.ReadAllTextAsync(Path.Combine(target, "Obsolete.sql")));
+            var schemaFile = Assert.Single(preview.Files, file => file.Path.EndsWith("zblocker.sql", StringComparison.OrdinalIgnoreCase));
+            Assert.False(File.Exists(Path.Combine(target, schemaFile.Path)));
+            var backup = Assert.Single(Directory.GetDirectories(backupRoot));
+            Assert.Equal(original, await File.ReadAllTextAsync(Path.Combine(backup, "Files", "First.sql")));
+            Assert.Equal(obsolete, await File.ReadAllTextAsync(Path.Combine(backup, "Files", "Obsolete.sql")));
+            Assert.True(File.Exists(Path.Combine(backup, "manifest.json")));
+        }
+        finally
+        {
+            blockedDirectory.SetAccessControl(originalSecurity);
+        }
+    }
+
+    [Fact]
+    public async Task ApplyAsync_RejectsBackupInsideProjectBeforeWriting()
+    {
+        var source = CreateProject("source");
+        var target = CreateProject("target");
+        Write(source, "First.sql", "CREATE TABLE dbo.First (Id int, Added int);");
+        var original = "CREATE TABLE dbo.First (Id int);";
+        Write(target, "First.sql", original);
+        var endpoint = () => Endpoint(source);
+        var preview = await ProjectUpdateService.PreviewAsync(Path.Combine(target, "Project.csproj"), "Debug", "AnyCPU", endpoint);
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => ProjectUpdateApplier.ApplyAsync(preview, endpoint, Path.Combine(target, "backups")));
+
+        Assert.Contains("outside the SQL project", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(original, await File.ReadAllTextAsync(Path.Combine(target, "First.sql")));
+        Assert.False(Directory.Exists(Path.Combine(target, "backups")));
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(root))
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    private string CreateProject(string name)
+    {
+        var directory = Path.Combine(root, name);
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(Path.Combine(directory, "Project.csproj"), "<Project Sdk=\"MSBuild.Sdk.SqlProj/4.4.0\"><PropertyGroup><TargetFramework>net8.0</TargetFramework><SqlServerVersion>Sql170</SqlServerVersion></PropertyGroup></Project>");
+        return directory;
+    }
+
+    private static SchemaCompareProjectEndpoint Endpoint(string directory) => new(
+        Path.Combine(directory, "Project.csproj"), Directory.GetFiles(directory, "*.sql"), Provider);
+
+    private static void Write(string directory, string name, string content) => File.WriteAllText(Path.Combine(directory, name), content);
+
+    [AttributeUsage(AttributeTargets.Method)]
+    internal sealed class WindowsFactAttribute : FactAttribute
+    {
+        public WindowsFactAttribute()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Skip = "This test uses Windows directory permissions.";
+            }
+        }
+    }
+}
