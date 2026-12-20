@@ -176,7 +176,25 @@ public sealed class ProjectUpdateServiceTests : IDisposable
         var endpoint = () => Endpoint(source);
         var preview = await ProjectUpdateService.PreviewAsync(Path.Combine(target, "Project.csproj"), "Debug", "AnyCPU", endpoint);
         var link = Path.Combine(root, "backup-link");
-        Directory.CreateSymbolicLink(link, target);
+        if (OperatingSystem.IsWindows())
+        {
+            var startInfo = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                Arguments = "/d /c mklink /J backup-link target",
+                WorkingDirectory = root,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using var process = System.Diagnostics.Process.Start(startInfo)
+                ?? throw new InvalidOperationException("Unable to start cmd.exe to create the test junction.");
+            await process.WaitForExitAsync();
+            Assert.Equal(0, process.ExitCode);
+        }
+        else
+        {
+            Directory.CreateSymbolicLink(link, target);
+        }
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             ProjectUpdateApplier.ApplyAsync(preview, endpoint, Path.Combine(link, "backups")));
