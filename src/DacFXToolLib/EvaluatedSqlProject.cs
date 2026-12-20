@@ -136,6 +136,22 @@ public sealed class EvaluatedSqlProject
         var deploymentScripts = ReadItemPaths(items, "PreDeploy")
             .Concat(ReadItemPaths(items, "PostDeploy"))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var deploymentScript in deploymentScripts)
+        {
+            if (!File.Exists(deploymentScript))
+            {
+                throw new InvalidOperationException($"Evaluated deployment script does not exist: {deploymentScript}");
+            }
+
+            using var scriptStream = new FileStream(deploymentScript, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 4096, useAsync: true);
+            using var scriptReader = new StreamReader(scriptStream);
+            var scriptText = await scriptReader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+            if (System.Text.RegularExpressions.Regex.IsMatch(scriptText, @"(?im)^\s*:\s*r\b", System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)))
+            {
+                throw new UnsupportedSqlProjectException($"Deployment scripts with SQLCMD includes are not supported: {deploymentScript}");
+            }
+        }
+
         var files = new List<string>();
         foreach (var item in items.GetProperty("Content").EnumerateArray())
         {

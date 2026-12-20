@@ -345,7 +345,17 @@ internal sealed class ProcessLauncher
             }
 
             var extracted = new FileInfo(path);
-            return extracted.Exists && extracted.Length == entry.Length;
+            if (!extracted.Exists || extracted.Length != entry.Length)
+            {
+                return false;
+            }
+
+            using (var archivedFile = entry.Open())
+            using (var extractedFile = File.OpenRead(path))
+            using (var hash = SHA256.Create())
+            {
+                return hash.ComputeHash(archivedFile).SequenceEqual(hash.ComputeHash(extractedFile));
+            }
         });
     }
 

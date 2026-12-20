@@ -1,7 +1,10 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using DacFXToolLib.Common;
 using Microsoft.SqlServer.Dac.Compare;
+using Microsoft.Win32.SafeHandles;
 
 namespace DacFXToolLib;
 
@@ -10,6 +13,13 @@ namespace DacFXToolLib;
 /// </summary>
 public static class ProjectUpdateApplier
 {
+    private const uint DeleteAccess = 0x00010000;
+    private const uint GenericRead = 0x80000000;
+    private const uint GenericWrite = 0x40000000;
+    private const uint FileShareRead = 0x00000001;
+    private const uint OpenExisting = 3;
+    private const int FileDispositionInfoClass = 4;
+
     public static async Task<ProjectUpdateResult> ApplyAsync(
         ProjectUpdatePreview approved,
         Func<SchemaCompareEndpoint> source,
@@ -49,11 +59,16 @@ public static class ProjectUpdateApplier
             var writable = staged.Files.Where(file => file.Before != null)
                 .Select(file => Path.Combine(projectDirectory, file.RelativePath))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var deleted = staged.Files.Where(file => file.After == null)
+                .Select(file => Path.Combine(projectDirectory, file.RelativePath))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var input in approved.Inputs)
             {
                 StagedProjectComparison.GetSafeRelativePath(projectDirectory, input.Path);
                 var access = writable.Contains(input.Path) ? FileAccess.ReadWrite : FileAccess.Read;
-                var stream = new FileStream(input.Path, FileMode.Open, access, FileShare.Read);
+                var stream = deleted.Contains(input.Path) && OperatingSystem.IsWindows()
+                    ? OpenForDeletion(input.Path)
+                    : new FileStream(input.Path, FileMode.Open, access, FileShare.Read);
                 streams.Add(input.Path, stream);
                 EnsureHash(stream, input.Hash, input.Path);
             }
@@ -116,10 +131,18 @@ public static class ProjectUpdateApplier
                 {
                     var stream = streams[destination];
                     EnsureBytes(stream, file.Before.Value, destination);
-                    await stream.DisposeAsync().ConfigureAwait(false);
-                    streams.Remove(destination);
-                    File.Delete(destination);
+                    if (OperatingSystem.IsWindows())
+                    {
+                        MarkForDeletion(stream.SafeFileHandle);
+                    }
+                    else
+                    {
+                        File.Delete(destination);
+                    }
+
                     applied.Add(file);
+                    streams.Remove(destination);
+                    await stream.DisposeAsync().ConfigureAwait(false);
                 }
                 else
                 {
@@ -147,7 +170,7 @@ public static class ProjectUpdateApplier
             await EnsureEvaluatedInputsAsync(approved, expectedInputs, cancellationToken).ConfigureAwait(false);
             return new ProjectUpdateResult { BackupDirectory = backupDirectory, Files = approved.Files };
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException)
+        catch (Exception exception) when (applied.Count != 0)
         {
             var failures = new List<Exception>();
             for (var index = applied.Count - 1; index >= 0; index--)
@@ -173,7 +196,7 @@ public static class ProjectUpdateApplier
                     {
                         using var restored = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
                         restored.Write(file.Before.Value.Span);
-                        await restored.FlushAsync(cancellationToken).ConfigureAwait(false);
+                        await restored.FlushAsync(CancellationToken.None).ConfigureAwait(false);
                         RandomAccess.FlushToDisk(restored.SafeFileHandle);
                     }
                     else
@@ -181,7 +204,7 @@ public static class ProjectUpdateApplier
                         throw new IOException($"Cannot restore {destination}: the path has been recreated.");
                     }
                 }
-                catch (Exception restoreException) when (restoreException is IOException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException)
+                catch (Exception restoreException)
                 {
                     failures.Add(restoreException);
                 }
@@ -192,6 +215,11 @@ public static class ProjectUpdateApplier
             {
                 failures.Insert(0, exception);
                 throw new AggregateException($"Project update failed and restoration was incomplete.{backupMessage}", failures);
+            }
+
+            if (exception is OperationCanceledException)
+            {
+                throw;
             }
 
             throw new InvalidOperationException($"Project update failed; any completed file changes were restored.{backupMessage}", exception);
@@ -250,5 +278,52 @@ public static class ProjectUpdateApplier
         stream.SetLength(0);
         stream.Write(bytes.Span);
         stream.Flush(flushToDisk: true);
+    }
+
+    private static FileStream OpenForDeletion(string path)
+    {
+        var handle = CreateFile(path, GenericRead | GenericWrite | DeleteAccess, FileShareRead, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            var error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            throw new Win32Exception(error, $"Could not open project input for deletion: {path}");
+        }
+
+        return new FileStream(handle, FileAccess.ReadWrite);
+    }
+
+    private static void MarkForDeletion(SafeFileHandle handle)
+    {
+        var disposition = new FileDispositionInfo { DeleteFile = true };
+        if (!SetFileInformationByHandle(handle, FileDispositionInfoClass, ref disposition, (uint)Marshal.SizeOf<FileDispositionInfo>()))
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not delete the verified project input.");
+        }
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFile(
+        string fileName,
+        uint desiredAccess,
+        uint shareMode,
+        IntPtr securityAttributes,
+        uint creationDisposition,
+        uint flagsAndAttributes,
+        IntPtr templateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetFileInformationByHandle(
+        SafeFileHandle fileHandle,
+        int fileInformationClass,
+        ref FileDispositionInfo fileInformation,
+        uint bufferSize);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileDispositionInfo
+    {
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool DeleteFile;
     }
 }

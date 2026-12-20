@@ -208,6 +208,12 @@ public sealed class ProjectUpdateServiceTests : IDisposable
     {
         if (Directory.Exists(root))
         {
+            var backupLink = Path.Combine(root, "backup-link");
+            if (Directory.Exists(backupLink) && (File.GetAttributes(backupLink) & FileAttributes.ReparsePoint) != 0)
+            {
+                Directory.Delete(backupLink);
+            }
+
             Directory.Delete(root, true);
         }
     }

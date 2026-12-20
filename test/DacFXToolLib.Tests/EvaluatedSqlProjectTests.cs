@@ -70,6 +70,19 @@ public sealed class EvaluatedSqlProjectTests : IDisposable
     }
 
     [Fact]
+    public async Task LoadAsync_RejectsDeploymentScriptsWithSqlCmdIncludes()
+    {
+        var project = CreateProject("<ItemGroup><PostDeploy Include=\"PostDeployment.sql\" /></ItemGroup>");
+        Write("PostDeployment.sql", ":r Included.sql");
+        Write("Included.sql", "SELECT 1;");
+
+        var exception = await Assert.ThrowsAsync<UnsupportedSqlProjectException>(() =>
+            EvaluatedSqlProject.LoadAsync(project, "Debug", "AnyCPU"));
+
+        Assert.Contains("SQLCMD includes", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task LoadAsync_IgnoresAutomaticMsBuildResponseFiles()
     {
         var project = CreateProject();
