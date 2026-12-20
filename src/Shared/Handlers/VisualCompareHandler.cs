@@ -169,7 +169,7 @@ internal static class VisualCompareHandler
         {
             if (previewPath != null)
             {
-                File.Delete(previewPath);
+                TryDeleteFile(previewPath);
             }
 
             vm.IsBusy = false;
