@@ -256,17 +256,29 @@ internal static class VisualCompareHandler
                 var launcher = new ProcessLauncher();
                 resultPath = await launcher.ApplyProjectUpdateAsync(previewPath, connectionString);
                 result = await Task.Run(() => ResultDeserializer.BuildProjectUpdateResult(resultPath));
+                appliedBackup = result.BackupDirectory;
             }
             finally
             {
-                Microsoft.VisualStudio.ErrorHandler.ThrowOnFailure(dialog.EndWaitDialog(out var _));
+                try
+                {
+                    var endResult = dialog.EndWaitDialog(out var _);
+                    if (Microsoft.VisualStudio.ErrorHandler.Failed(endResult))
+                    {
+                        System.Diagnostics.Debug.WriteLine($"Unable to end the project update wait dialog: 0x{endResult:X8}");
+                    }
+                }
+                catch (Exception exception) when (exception is System.Runtime.InteropServices.COMException or System.Runtime.InteropServices.InvalidComObjectException)
+                {
+                    System.Diagnostics.Debug.WriteLine(exception);
+                }
+
                 if (resultPath != null)
                 {
-                    File.Delete(resultPath);
+                    TryDeleteFile(resultPath);
                 }
             }
 
-            appliedBackup = result.BackupDirectory;
             vm.Status = $"Project files updated. Backup: {result.BackupDirectory}";
             var built = await VS.Build.BuildProjectAsync(project, BuildAction.Rebuild);
             if (!built)
