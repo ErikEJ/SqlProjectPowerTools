@@ -157,7 +157,9 @@ public sealed class EvaluatedSqlProject
                 throw new InvalidOperationException($"Evaluated project input does not exist: {file}");
             }
 
-            var text = await File.ReadAllTextAsync(file, cancellationToken).ConfigureAwait(false);
+            using var sqlStream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 4096, useAsync: true);
+            using var reader = new StreamReader(sqlStream);
+            var text = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
             if (text.Contains("$(", StringComparison.Ordinal)
                 || System.Text.RegularExpressions.Regex.IsMatch(text, @"(?im)^\s*:(?:r|setvar)\b", System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)))
             {
