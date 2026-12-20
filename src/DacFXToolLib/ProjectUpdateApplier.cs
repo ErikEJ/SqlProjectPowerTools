@@ -31,6 +31,7 @@ public static class ProjectUpdateApplier
 
         var projectDirectory = Path.GetDirectoryName(approved.ProjectPath) ?? throw new InvalidOperationException("The project has no parent directory.");
         var backupDirectory = Path.Combine(Path.GetFullPath(backupRoot), Guid.NewGuid().ToString("N"));
+        StagedProjectComparison.GetSafeRelativePath(Path.GetPathRoot(backupDirectory)!, backupDirectory);
         var backupRelativePath = Path.GetRelativePath(projectDirectory, backupDirectory);
         if (!Path.IsPathRooted(backupRelativePath)
             && !backupRelativePath.Equals("..", StringComparison.Ordinal)
