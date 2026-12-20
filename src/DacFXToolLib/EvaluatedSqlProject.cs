@@ -140,9 +140,14 @@ public sealed class EvaluatedSqlProject
         foreach (var item in items.GetProperty("Content").EnumerateArray())
         {
             var file = Path.GetFullPath(item.GetProperty("FullPath").GetString()!);
-            if (!file.EndsWith(".sql", StringComparison.OrdinalIgnoreCase) || deploymentScripts.Contains(file))
+            if (!file.EndsWith(".sql", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
+            }
+
+            if (deploymentScripts.Contains(file))
+            {
+                throw new UnsupportedSqlProjectException($"A deployment script is also a schema input: {file}");
             }
 
             var relativePath = Path.GetRelativePath(directory, file);
