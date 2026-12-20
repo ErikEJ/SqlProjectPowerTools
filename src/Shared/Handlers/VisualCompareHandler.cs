@@ -160,12 +160,20 @@ internal static class VisualCompareHandler
         control.ClearProjectPreview();
         vm.IsBusy = true;
         vm.Status = "Comparing database to project sources...";
+        var unloaded = false;
+        System.Windows.RoutedEventHandler onUnloaded = (_, _) => unloaded = true;
+        control.Unloaded += onUnloaded;
         string previewPath = null;
         try
         {
             var launcher = new ProcessLauncher();
             previewPath = await launcher.GetProjectUpdatePreviewAsync(project.FullPath, configuration, platform, connectionString);
             var preview = await Task.Run(() => ResultDeserializer.BuildProjectUpdatePreview(previewPath));
+            if (unloaded)
+            {
+                return;
+            }
+
             var capturedPath = previewPath;
             control.SetProjectPreview(preview, capturedPath, GetDatabaseName(connectionString), project.Name,
                 () => ApplyProjectUpdateAsync(project, preview, capturedPath, connectionString, control));
@@ -173,6 +181,7 @@ internal static class VisualCompareHandler
         }
         finally
         {
+            control.Unloaded -= onUnloaded;
             if (previewPath != null)
             {
                 TryDeleteFile(previewPath);
