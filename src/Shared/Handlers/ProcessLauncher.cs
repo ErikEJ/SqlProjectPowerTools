@@ -276,19 +276,24 @@ internal sealed class ProcessLauncher
         var cacheRoot = Path.Combine(Path.GetTempPath(), toolFolder + archiveHash);
         using (var archive = ZipFile.OpenRead(zipPath))
         {
-            if (IsValidCache(cacheRoot, archive, archiveHash))
+            var publishDirectory = cacheRoot;
+            if (Directory.Exists(cacheRoot))
             {
-                return Path.Combine(cacheRoot, exeName);
-            }
+                if (IsValidCache(cacheRoot, archive, archiveHash))
+                {
+                    return Path.Combine(cacheRoot, exeName);
+                }
 
-            var publishDirectory = Directory.Exists(cacheRoot) ? $"{cacheRoot}.recovered" : cacheRoot;
-            if (IsValidCache(publishDirectory, archive, archiveHash))
-            {
-                return Path.Combine(publishDirectory, exeName);
+                publishDirectory = $"{cacheRoot}.recovered";
             }
 
             if (Directory.Exists(publishDirectory))
             {
+                if (IsValidCache(publishDirectory, archive, archiveHash))
+                {
+                    return Path.Combine(publishDirectory, exeName);
+                }
+
                 throw new InvalidOperationException("The extracted CLI cache is invalid and cannot be safely replaced.");
             }
 
