@@ -334,9 +334,24 @@ internal sealed class ProcessLauncher
 
         return archive.Entries.Where(entry => !string.IsNullOrEmpty(entry.Name)).All(entry =>
         {
-            var extracted = new FileInfo(Path.Combine(directory, entry.FullName));
+            if (!TryGetArchiveEntryPath(directory, entry.FullName, out var path))
+            {
+                return false;
+            }
+
+            var extracted = new FileInfo(path);
             return extracted.Exists && extracted.Length == entry.Length;
         });
+    }
+
+    private static bool TryGetArchiveEntryPath(string directory, string entryName, out string path)
+    {
+        path = Path.GetFullPath(Path.Combine(directory, entryName));
+        var relativePath = Path.GetRelativePath(directory, path);
+        return !Path.IsPathRooted(relativePath)
+            && !relativePath.Equals("..", StringComparison.Ordinal)
+            && !relativePath.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
+            && !relativePath.StartsWith($"..{Path.AltDirectorySeparatorChar}", StringComparison.Ordinal);
     }
 
     private static void TryDeleteDirectory(string directory)
