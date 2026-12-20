@@ -40,8 +40,14 @@ internal static class VisualCompareHandler
 
             if (databaseIsSource && project.IsMsBuildSdkSqlDatabaseProject())
             {
-                await RunProjectPreviewAsync(project, dbInfo.ConnectionString);
-                return;
+                try
+                {
+                    await RunProjectPreviewAsync(project, dbInfo.ConnectionString);
+                    return;
+                }
+                catch (UnsupportedSqlProjectException)
+                {
+                }
             }
 
             var dacOptions = new DataApiBuilderOptions

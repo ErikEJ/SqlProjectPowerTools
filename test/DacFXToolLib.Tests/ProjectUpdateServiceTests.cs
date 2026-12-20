@@ -1,5 +1,6 @@
 using System.Security.AccessControl;
 using System.Security.Principal;
+using DacFXToolLib.Common;
 using Microsoft.SqlServer.Dac.Compare;
 
 namespace DacFXToolLib.Tests;
@@ -61,6 +62,18 @@ public sealed class ProjectUpdateServiceTests : IDisposable
         Assert.Single(staged.Files);
         Assert.Equal("Change", Assert.Single(preview.Files).Action);
         Assert.DoesNotContain("Added", await File.ReadAllTextAsync(Path.Combine(target, "First.sql")), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task PreviewAsync_RejectsGeneratedFileThatWouldBecomeDeploymentScript()
+    {
+        var source = CreateProject("source");
+        var target = CreateProject("target", "<ItemGroup><PreDeploy Include=\"dbo/Tables/*.sql\" /></ItemGroup>");
+        Write(source, "NewTable.sql", "CREATE TABLE dbo.NewTable (Id int);");
+        var endpoint = () => Endpoint(source);
+
+        await Assert.ThrowsAsync<UnsupportedSqlProjectException>(() =>
+            ProjectUpdateService.PreviewAsync(Path.Combine(target, "Project.csproj"), "Debug", "AnyCPU", endpoint));
     }
 
     [Fact]
@@ -152,6 +165,27 @@ public sealed class ProjectUpdateServiceTests : IDisposable
         Assert.False(Directory.Exists(Path.Combine(target, "backups")));
     }
 
+    [Fact]
+    public async Task ApplyAsync_RejectsBackupPathThatResolvesIntoProjectThroughSymlink()
+    {
+        var source = CreateProject("source");
+        var target = CreateProject("target");
+        Write(source, "First.sql", "CREATE TABLE dbo.First (Id int, Added int);");
+        var original = "CREATE TABLE dbo.First (Id int);";
+        Write(target, "First.sql", original);
+        var endpoint = () => Endpoint(source);
+        var preview = await ProjectUpdateService.PreviewAsync(Path.Combine(target, "Project.csproj"), "Debug", "AnyCPU", endpoint);
+        var link = Path.Combine(root, "backup-link");
+        Directory.CreateSymbolicLink(link, target);
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            ProjectUpdateApplier.ApplyAsync(preview, endpoint, Path.Combine(link, "backups")));
+
+        Assert.Contains("Symbolic links and junctions are not supported", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(original, await File.ReadAllTextAsync(Path.Combine(target, "First.sql")));
+        Assert.False(Directory.Exists(Path.Combine(target, "backups")));
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(root))
@@ -160,11 +194,11 @@ public sealed class ProjectUpdateServiceTests : IDisposable
         }
     }
 
-    private string CreateProject(string name)
+    private string CreateProject(string name, string additionalContent = "")
     {
         var directory = Path.Combine(root, name);
         Directory.CreateDirectory(directory);
-        File.WriteAllText(Path.Combine(directory, "Project.csproj"), "<Project Sdk=\"MSBuild.Sdk.SqlProj/4.4.0\"><PropertyGroup><TargetFramework>net8.0</TargetFramework><SqlServerVersion>Sql170</SqlServerVersion></PropertyGroup></Project>");
+        File.WriteAllText(Path.Combine(directory, "Project.csproj"), $"<Project Sdk=\"MSBuild.Sdk.SqlProj/4.4.0\"><PropertyGroup><TargetFramework>net8.0</TargetFramework><SqlServerVersion>Sql170</SqlServerVersion></PropertyGroup>{additionalContent}</Project>");
         return directory;
     }
 

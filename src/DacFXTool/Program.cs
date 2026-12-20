@@ -240,7 +240,8 @@ internal static class Program
                 if (args.Length == 4 && args[0] == "projectpreview")
                 {
                     var connection = GetProjectUpdateConnection();
-                    var preview = await ProjectUpdateService.PreviewAsync(args[1], args[2], args[3], () => new SchemaCompareDatabaseEndpoint(connection));
+                    var preview = await WithProjectUpdateSourceSnapshotAsync(connection, source =>
+                        ProjectUpdateService.PreviewAsync(args[1], args[2], args[3], source));
                     var path = await WriteProjectUpdateResultAsync(preview);
                     await Console.Out.WriteLineAsync("Result:");
                     await Console.Out.WriteLineAsync(path);
@@ -259,7 +260,8 @@ internal static class Program
                     }
 
                     var backupRoot = Path.Combine(appData, "SqlProjectPowerTools", "ProjectUpdateBackups");
-                    var result = await ProjectUpdateApplier.ApplyAsync(preview, () => new SchemaCompareDatabaseEndpoint(connection), backupRoot);
+                    var result = await WithProjectUpdateSourceSnapshotAsync(connection, source =>
+                        ProjectUpdateApplier.ApplyAsync(preview, source, backupRoot));
                     var path = await WriteProjectUpdateResultAsync(result);
                     await Console.Out.WriteLineAsync("Result:");
                     await Console.Out.WriteLineAsync(path);
@@ -342,6 +344,12 @@ internal static class Program
 
             return 0;
         }
+        catch (UnsupportedSqlProjectException ex)
+        {
+            await Console.Out.WriteLineAsync("UnsupportedProject:");
+            await Console.Out.WriteLineAsync(ex.Message);
+            return 2;
+        }
 #pragma warning disable CA1031 // Do not catch general exception types
         catch (Exception ex)
         {
@@ -358,6 +366,45 @@ internal static class Program
         return string.IsNullOrWhiteSpace(connection)
             ? throw new InvalidOperationException("A database connection is required for project update.")
             : connection;
+    }
+
+    private static async Task<T> WithProjectUpdateSourceSnapshotAsync<T>(
+        string connection,
+        Func<Func<SchemaCompareEndpoint>, Task<T>> action)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"SqlProjSource_{Guid.NewGuid():N}.dacpac");
+        SchemaCompareEndpoint? endpoint = null;
+        SchemaCompareEndpoint GetSource()
+        {
+            if (endpoint == null)
+            {
+                new SchemaExtractor(connection).Extract(path, DacExtractTarget.SchemaObjectType);
+                endpoint = new SchemaCompareDacpacEndpoint(path);
+            }
+
+            return endpoint;
+        }
+
+        try
+        {
+            return await action(GetSource);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
     }
 
     private static async Task<string> WriteProjectUpdateResultAsync<T>(T result)

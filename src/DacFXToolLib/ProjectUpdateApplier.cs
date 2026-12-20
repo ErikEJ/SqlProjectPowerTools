@@ -19,10 +19,14 @@ public static class ProjectUpdateApplier
         ArgumentException.ThrowIfNullOrWhiteSpace(backupRoot);
         var staged = await ProjectUpdateService.VerifyAsync(approved, source, cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        return ApplyVerified(approved, staged, backupRoot);
+        return await ApplyVerifiedAsync(approved, staged, backupRoot, cancellationToken).ConfigureAwait(false);
     }
 
-    private static ProjectUpdateResult ApplyVerified(ProjectUpdatePreview approved, StagedProjectComparisonResult staged, string backupRoot)
+    private static async Task<ProjectUpdateResult> ApplyVerifiedAsync(
+        ProjectUpdatePreview approved,
+        StagedProjectComparisonResult staged,
+        string backupRoot,
+        CancellationToken cancellationToken)
     {
         if (staged.Files.Count == 0)
         {
@@ -31,14 +35,7 @@ public static class ProjectUpdateApplier
 
         var projectDirectory = Path.GetDirectoryName(approved.ProjectPath) ?? throw new InvalidOperationException("The project has no parent directory.");
         var backupDirectory = Path.Combine(Path.GetFullPath(backupRoot), Guid.NewGuid().ToString("N"));
-        StagedProjectComparison.GetSafeRelativePath(Path.GetPathRoot(backupDirectory)!, backupDirectory);
-        var backupRelativePath = Path.GetRelativePath(projectDirectory, backupDirectory);
-        if (!Path.IsPathRooted(backupRelativePath)
-            && !backupRelativePath.Equals("..", StringComparison.Ordinal)
-            && !backupRelativePath.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
-        {
-            throw new InvalidOperationException("The backup directory must be outside the SQL project.");
-        }
+        ValidateBackupDirectory(projectDirectory, backupDirectory);
 
         var streams = new Dictionary<string, FileStream>(StringComparer.OrdinalIgnoreCase);
         var applied = new List<StagedProjectFileChange>();
@@ -61,6 +58,11 @@ public static class ProjectUpdateApplier
                 EnsureHash(stream, input.Hash, input.Path);
             }
 
+            await EnsureEvaluatedInputsAsync(
+                approved,
+                approved.Inputs.Select(input => input.Path).ToHashSet(StringComparer.OrdinalIgnoreCase),
+                cancellationToken).ConfigureAwait(false);
+
             foreach (var file in staged.Files)
             {
                 var destination = Path.Combine(projectDirectory, file.RelativePath);
@@ -76,6 +78,7 @@ public static class ProjectUpdateApplier
                 }
             }
 
+            ValidateBackupDirectory(projectDirectory, backupDirectory);
             Directory.CreateDirectory(backupDirectory);
             backupCreated = true;
             foreach (var file in staged.Files.Where(file => file.Before != null))
@@ -84,14 +87,16 @@ public static class ProjectUpdateApplier
                 Directory.CreateDirectory(Path.GetDirectoryName(backupPath)!);
                 using var backup = new FileStream(backupPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
                 backup.Write(file.Before!.Value.Span);
-                backup.Flush(flushToDisk: true);
+                await backup.FlushAsync(cancellationToken).ConfigureAwait(false);
+                RandomAccess.FlushToDisk(backup.SafeFileHandle);
             }
 
             var manifestPath = Path.Combine(backupDirectory, "manifest.json");
             using (var manifest = new FileStream(manifestPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 JsonSerializer.Serialize(manifest, new ProjectUpdateResult { BackupDirectory = backupDirectory, Files = approved.Files });
-                manifest.Flush(flushToDisk: true);
+                await manifest.FlushAsync(cancellationToken).ConfigureAwait(false);
+                RandomAccess.FlushToDisk(manifest.SafeFileHandle);
             }
 
             foreach (var file in staged.Files)
@@ -111,7 +116,7 @@ public static class ProjectUpdateApplier
                 {
                     var stream = streams[destination];
                     EnsureBytes(stream, file.Before.Value, destination);
-                    stream.Dispose();
+                    await stream.DisposeAsync().ConfigureAwait(false);
                     streams.Remove(destination);
                     File.Delete(destination);
                     applied.Add(file);
@@ -125,6 +130,21 @@ public static class ProjectUpdateApplier
                 }
             }
 
+            var expectedInputs = approved.Inputs.Select(input => input.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in staged.Files)
+            {
+                var path = Path.GetFullPath(Path.Combine(projectDirectory, file.RelativePath));
+                if (file.After == null)
+                {
+                    expectedInputs.Remove(path);
+                }
+                else
+                {
+                    expectedInputs.Add(path);
+                }
+            }
+
+            await EnsureEvaluatedInputsAsync(approved, expectedInputs, cancellationToken).ConfigureAwait(false);
             return new ProjectUpdateResult { BackupDirectory = backupDirectory, Files = approved.Files };
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException)
@@ -140,7 +160,7 @@ public static class ProjectUpdateApplier
                     {
                         if (streams.Remove(destination, out var created))
                         {
-                            created.Dispose();
+                            await created.DisposeAsync().ConfigureAwait(false);
                         }
 
                         File.Delete(destination);
@@ -153,7 +173,8 @@ public static class ProjectUpdateApplier
                     {
                         using var restored = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
                         restored.Write(file.Before.Value.Span);
-                        restored.Flush(flushToDisk: true);
+                        await restored.FlushAsync(cancellationToken).ConfigureAwait(false);
+                        RandomAccess.FlushToDisk(restored.SafeFileHandle);
                     }
                     else
                     {
@@ -179,8 +200,33 @@ public static class ProjectUpdateApplier
         {
             foreach (var stream in streams.Values)
             {
-                stream.Dispose();
+                await stream.DisposeAsync().ConfigureAwait(false);
             }
+        }
+    }
+
+    private static async Task EnsureEvaluatedInputsAsync(
+        ProjectUpdatePreview approved,
+        HashSet<string> expectedInputs,
+        CancellationToken cancellationToken)
+    {
+        var evaluated = await EvaluatedSqlProject.LoadAsync(
+            approved.ProjectPath, approved.Configuration, approved.Platform, cancellationToken).ConfigureAwait(false);
+        if (!expectedInputs.SetEquals(evaluated.Files))
+        {
+            throw new InvalidOperationException("The evaluated SQL project inputs changed during apply. Run the comparison again.");
+        }
+    }
+
+    private static void ValidateBackupDirectory(string projectDirectory, string backupDirectory)
+    {
+        StagedProjectComparison.GetSafeRelativePath(Path.GetPathRoot(backupDirectory)!, backupDirectory);
+        var backupRelativePath = Path.GetRelativePath(projectDirectory, backupDirectory);
+        if (!Path.IsPathRooted(backupRelativePath)
+            && !backupRelativePath.Equals("..", StringComparison.Ordinal)
+            && !backupRelativePath.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("The backup directory must be outside the SQL project.");
         }
     }
 

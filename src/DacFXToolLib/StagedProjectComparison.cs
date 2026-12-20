@@ -9,11 +9,13 @@ namespace DacFXToolLib;
 /// </summary>
 public static class StagedProjectComparison
 {
-    public static StagedProjectComparisonResult Compare(
+    public static async Task<StagedProjectComparisonResult> CompareAsync(
         Func<SchemaCompareEndpoint> sourceFactory,
         string projectPath,
         IReadOnlyCollection<string> sourceFiles,
-        string schemaProvider)
+        string schemaProvider,
+        string configuration,
+        string platform)
     {
         ArgumentNullException.ThrowIfNull(sourceFactory);
         ArgumentException.ThrowIfNullOrWhiteSpace(projectPath);
@@ -50,7 +52,7 @@ public static class StagedProjectComparison
                     throw new InvalidOperationException($"Project input is not a SQL file: {file}");
                 }
 
-                var bytes = File.ReadAllBytes(file);
+                var bytes = await File.ReadAllBytesAsync(file).ConfigureAwait(false);
                 if (!originals.TryAdd(relativePath, bytes))
                 {
                     throw new InvalidOperationException($"Duplicate project input: {relativePath}");
@@ -58,12 +60,13 @@ public static class StagedProjectComparison
 
                 var stagedFile = Path.Combine(stagingDirectory, relativePath);
                 Directory.CreateDirectory(Path.GetDirectoryName(stagedFile)!);
-                File.WriteAllBytes(stagedFile, bytes);
+                await File.WriteAllBytesAsync(stagedFile, bytes).ConfigureAwait(false);
                 stagedFiles.Add(stagedFile);
             }
 
             var target = new SchemaCompareProjectEndpoint(stagedProject, stagedFiles.ToArray(), schemaProvider);
-            var comparison = new SchemaComparison(sourceFactory(), target);
+            var sourceEndpoint = sourceFactory();
+            var comparison = new SchemaComparison(sourceEndpoint, target);
             comparison.Options.IgnorePermissions = true;
             comparison.Options.DropObjectsNotInSource = true;
             var result = comparison.Compare();
@@ -104,7 +107,9 @@ public static class StagedProjectComparison
             var staged = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
             for (var attempt = 0; attempt < 2; attempt++)
             {
-                if (!File.ReadAllBytes(stagedProject).AsSpan().SequenceEqual(File.ReadAllBytes(projectPath)))
+                var stagedProjectBytes = await File.ReadAllBytesAsync(stagedProject).ConfigureAwait(false);
+                var currentProjectBytes = await File.ReadAllBytesAsync(projectPath).ConfigureAwait(false);
+                if (!stagedProjectBytes.AsSpan().SequenceEqual(currentProjectBytes))
                 {
                     throw new InvalidOperationException("DacFx unexpectedly modified the staged project file.");
                 }
@@ -123,14 +128,14 @@ public static class StagedProjectComparison
                         throw new InvalidOperationException($"Unexpected staged file: {relativePath}");
                     }
 
-                    staged.Add(relativePath, File.ReadAllBytes(file));
+                    staged.Add(relativePath, await File.ReadAllBytesAsync(file).ConfigureAwait(false));
                 }
 
                 var stagedTarget = new SchemaCompareProjectEndpoint(
                     stagedProject,
                     staged.Keys.Select(path => Path.Combine(stagingDirectory, path)).ToArray(),
                     schemaProvider);
-                var verification = new SchemaComparison(sourceFactory(), stagedTarget);
+                var verification = new SchemaComparison(sourceEndpoint, stagedTarget);
                 verification.Options.IgnorePermissions = true;
                 verification.Options.DropObjectsNotInSource = true;
                 var verifiedResult = verification.Compare();
@@ -160,6 +165,15 @@ public static class StagedProjectComparison
                 {
                     throw new InvalidOperationException($"Could not reconcile staged project changes: {retry.ErrorMessage}");
                 }
+            }
+
+            var evaluated = await EvaluatedSqlProject.LoadAsync(stagedProject, configuration, platform).ConfigureAwait(false);
+            var stagedSchemaFiles = staged.Keys
+                .Select(path => Path.GetFullPath(Path.Combine(stagingDirectory, path)))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (!stagedSchemaFiles.SetEquals(evaluated.Files))
+            {
+                throw new UnsupportedSqlProjectException("The staged SQL files do not match the project's evaluated schema inputs.");
             }
 
             var changes = new List<StagedProjectFileChange>();
@@ -228,10 +242,18 @@ public static class StagedProjectComparison
         for (var index = 0; index < components.Length; index++)
         {
             current = Path.Combine(current, components[index]);
-            if ((File.Exists(current) || Directory.Exists(current))
-                && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+            try
             {
-                throw new InvalidOperationException($"Symbolic links and junctions are not supported: {current}");
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new InvalidOperationException($"Symbolic links and junctions are not supported: {current}");
+                }
+            }
+            catch (FileNotFoundException)
+            {
+            }
+            catch (DirectoryNotFoundException)
+            {
             }
 
             if (index < components.Length - 1 && File.Exists(current))

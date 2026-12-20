@@ -15,18 +15,15 @@ namespace SqlProjectsPowerTools;
 internal sealed class ProcessLauncher
 {
     private readonly string toolFolder;
-    private readonly string toolRoot;
     private readonly string exeName;
     private readonly string zipName;
 
     public ProcessLauncher()
     {
         var versionSuffix = FileVersionInfo.GetVersionInfo(typeof(VsixPackage).Assembly.Location).FileVersion;
-        toolFolder = $"dacfxtool.";
         exeName = $"dacfxtool.dll";
         zipName = $"dacfxtool.exe.zip";
-        toolRoot = toolFolder;
-        toolFolder += versionSuffix;
+        toolFolder = $"dacfxtool.{versionSuffix}.";
     }
 
     public async Task<IList<TableModel>> GetTablesAsync(string connectionString, DatabaseType databaseType)
@@ -188,6 +185,12 @@ internal sealed class ProcessLauncher
         var startInfo = await CreateStartInfoAsync(arguments);
         startInfo.EnvironmentVariables[ProjectUpdatePreview.ConnectionEnvironmentVariable] = connectionString;
         var output = await RunProcessAsync(startInfo);
+        const string unsupportedPrefix = "UnsupportedProject:";
+        if (output.StartsWith(unsupportedPrefix, StringComparison.Ordinal))
+        {
+            throw new UnsupportedSqlProjectException(output.Substring(unsupportedPrefix.Length).Trim());
+        }
+
         return ResultDeserializer.BuildDiagramResult(output);
     }
 
@@ -259,15 +262,10 @@ internal sealed class ProcessLauncher
 
     private string DropNetCoreFiles()
     {
-        var toDir = Path.Combine(Path.GetTempPath(), toolFolder);
         var fromDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
 
         Debug.Assert(fromDir != null, nameof(fromDir) + " != null");
-        Debug.Assert(toDir != null, nameof(toDir) + " != null");
-
-        var fullPath = Path.Combine(toDir, exeName);
         var zipPath = Path.Combine(fromDir, zipName);
-        var markerPath = Path.Combine(toDir, ".archive-sha256");
         string archiveHash;
         using (var hash = SHA256.Create())
         using (var stream = File.OpenRead(zipPath))
@@ -275,43 +273,84 @@ internal sealed class ProcessLauncher
             archiveHash = BitConverter.ToString(hash.ComputeHash(stream));
         }
 
+        var cacheRoot = Path.Combine(Path.GetTempPath(), toolFolder + archiveHash);
         using (var archive = ZipFile.OpenRead(zipPath))
         {
-            if (File.Exists(fullPath) && File.Exists(markerPath)
-                && File.ReadAllText(markerPath) == archiveHash
-                && archive.Entries.Where(entry => !string.IsNullOrEmpty(entry.Name)).All(entry =>
-                {
-                    var extracted = new FileInfo(Path.Combine(toDir, entry.FullName));
-                    return extracted.Exists && extracted.Length == entry.Length;
-                }))
+            if (IsValidCache(cacheRoot, archive, archiveHash))
             {
-                return fullPath;
+                return Path.Combine(cacheRoot, exeName);
             }
 
-            if (Directory.Exists(toDir))
+            var publishDirectory = Directory.Exists(cacheRoot) ? $"{cacheRoot}.recovered" : cacheRoot;
+            if (IsValidCache(publishDirectory, archive, archiveHash))
             {
-                Directory.Delete(toDir, true);
+                return Path.Combine(publishDirectory, exeName);
             }
 
-            Directory.CreateDirectory(toDir);
-            archive.ExtractToDirectory(toDir, true);
-            File.WriteAllText(markerPath, archiveHash);
-        }
+            if (Directory.Exists(publishDirectory))
+            {
+                throw new InvalidOperationException("The extracted CLI cache is invalid and cannot be safely replaced.");
+            }
 
-        var dirs = Directory.GetDirectories(Path.GetTempPath(), toolRoot + "*");
-
-        foreach (var dir in dirs.Where(dir => !dir.Equals(toDir, StringComparison.Ordinal)))
-        {
+            var extractionDirectory = Path.Combine(Path.GetTempPath(), $"{toolFolder}{archiveHash}.{Guid.NewGuid():N}.tmp");
+            Directory.CreateDirectory(extractionDirectory);
             try
             {
-                Directory.Delete(dir, true);
+                archive.ExtractToDirectory(extractionDirectory);
+                File.WriteAllText(Path.Combine(extractionDirectory, ".archive-sha256"), archiveHash);
+
+                try
+                {
+                    Directory.Move(extractionDirectory, publishDirectory);
+                }
+                catch (IOException) when (Directory.Exists(publishDirectory))
+                {
+                    if (IsValidCache(publishDirectory, archive, archiveHash))
+                    {
+                        return Path.Combine(publishDirectory, exeName);
+                    }
+
+                    throw new InvalidOperationException("The extracted CLI cache is invalid and cannot be safely replaced.");
+                }
+
+                return Path.Combine(publishDirectory, exeName);
             }
-            catch
+            finally
             {
-                // Ignore
+                TryDeleteDirectory(extractionDirectory);
             }
         }
+    }
 
-        return fullPath;
+    private static bool IsValidCache(string directory, ZipArchive archive, string archiveHash)
+    {
+        var markerPath = Path.Combine(directory, ".archive-sha256");
+        if (!File.Exists(Path.Combine(directory, "dacfxtool.dll"))
+            || !File.Exists(markerPath)
+            || !string.Equals(File.ReadAllText(markerPath), archiveHash, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return archive.Entries.Where(entry => !string.IsNullOrEmpty(entry.Name)).All(entry =>
+        {
+            var extracted = new FileInfo(Path.Combine(directory, entry.FullName));
+            return extracted.Exists && extracted.Length == entry.Length;
+        });
+    }
+
+    private static void TryDeleteDirectory(string directory)
+    {
+        try
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, true);
+            }
+        }
+        catch
+        {
+            // Ignore
+        }
     }
 }

@@ -40,6 +40,28 @@ public sealed class ProjectUpdateConnectionTests
         Assert.Contains("missing.csproj", output, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task ProjectPreview_ReportsUnsupportedProjectsBeforeConnectingToDatabase()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"UnsupportedSqlProject_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var project = Path.Combine(directory, "Project.csproj");
+        await File.WriteAllTextAsync(project,
+            "<Project Sdk=\"MSBuild.Sdk.SqlProj/4.4.0\"><PropertyGroup><TargetFramework>net8.0</TargetFramework><SqlServerVersion>Sql170</SqlServerVersion></PropertyGroup><ItemGroup><PackageReference Include=\"Example\" Version=\"1.0.0\" /></ItemGroup></Project>");
+        try
+        {
+            var (exitCode, output) = await RunAsync("Server=localhost;Database=Test;", "projectpreview", project, "Debug", "AnyCPU");
+
+            Assert.Equal(2, exitCode);
+            Assert.Contains("UnsupportedProject:", output, StringComparison.Ordinal);
+            Assert.Contains("PackageReference", output, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
     private static async Task<(int ExitCode, string Output)> RunAsync(string? connection, params string[] arguments)
     {
         var directory = AppContext.BaseDirectory;

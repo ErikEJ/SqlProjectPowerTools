@@ -1,3 +1,5 @@
+using DacFXToolLib.Common;
+
 namespace DacFXToolLib.Tests;
 
 public sealed class EvaluatedSqlProjectTests : IDisposable
@@ -42,7 +44,7 @@ public sealed class EvaluatedSqlProjectTests : IDisposable
     {
         var project = CreateProject(content);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => EvaluatedSqlProject.LoadAsync(project, "Debug", "AnyCPU"));
+        await Assert.ThrowsAsync<UnsupportedSqlProjectException>(() => EvaluatedSqlProject.LoadAsync(project, "Debug", "AnyCPU"));
     }
 
     [Fact]
@@ -51,7 +53,7 @@ public sealed class EvaluatedSqlProjectTests : IDisposable
         var project = CreateProject();
         await File.WriteAllTextAsync(project, "<Project Sdk=\"MSBuild.Sdk.SqlProj/5.0.0\" />");
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => EvaluatedSqlProject.LoadAsync(project, "Debug", "AnyCPU"));
+        var exception = await Assert.ThrowsAsync<UnsupportedSqlProjectException>(() => EvaluatedSqlProject.LoadAsync(project, "Debug", "AnyCPU"));
 
         Assert.Contains("4.4.0", exception.Message, StringComparison.Ordinal);
     }
@@ -62,9 +64,31 @@ public sealed class EvaluatedSqlProjectTests : IDisposable
         var project = CreateProject();
         Write("Table.sql", "CREATE TABLE dbo.T (Id $(ColumnType));");
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => EvaluatedSqlProject.LoadAsync(project, "Debug", "AnyCPU"));
+        var exception = await Assert.ThrowsAsync<UnsupportedSqlProjectException>(() => EvaluatedSqlProject.LoadAsync(project, "Debug", "AnyCPU"));
 
         Assert.Contains("SQLCMD", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task LoadAsync_IgnoresAutomaticMsBuildResponseFiles()
+    {
+        var project = CreateProject();
+        await File.WriteAllTextAsync(Path.Combine(root, "MSBuild.rsp"), "-property:SqlServerVersion=Sql120");
+
+        var result = await EvaluatedSqlProject.LoadAsync(project, "Debug", "AnyCPU");
+
+        Assert.Equal("Microsoft.Data.Tools.Schema.Sql.Sql170DatabaseSchemaProvider", result.SchemaProvider);
+    }
+
+    [Fact]
+    public async Task LoadAsync_RejectsNonLiteralTargetFrameworkBeforeEvaluation()
+    {
+        var project = CreateProject();
+        await File.WriteAllTextAsync(project, "<Project Sdk=\"MSBuild.Sdk.SqlProj/4.4.0\"><PropertyGroup><TargetFramework>$(InjectedFramework)</TargetFramework><SqlServerVersion>Sql170</SqlServerVersion></PropertyGroup></Project>");
+
+        var exception = await Assert.ThrowsAsync<UnsupportedSqlProjectException>(() => EvaluatedSqlProject.LoadAsync(project, "Debug", "AnyCPU"));
+
+        Assert.Contains("TargetFramework literal", exception.Message, StringComparison.Ordinal);
     }
 
     public void Dispose()
@@ -85,7 +109,7 @@ public sealed class EvaluatedSqlProjectTests : IDisposable
 
     private void Write(string relativePath, string content)
     {
-        var path = Path.Combine(root, relativePath);
+        var path = Path.Combine(root, relativePath.Replace('\\', Path.DirectorySeparatorChar));
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, content);
     }

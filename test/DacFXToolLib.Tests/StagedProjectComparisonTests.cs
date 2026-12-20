@@ -9,7 +9,7 @@ public sealed class StagedProjectComparisonTests : IDisposable
     private readonly string root = Path.Combine(Path.GetTempPath(), $"StagedProjectComparisonTests_{Guid.NewGuid():N}");
 
     [Fact]
-    public void Compare_StagesAddChangeAndDelete_WithoutModifyingProject()
+    public async Task Compare_StagesAddChangeAndDelete_WithoutModifyingProject()
     {
         var source = CreateProject("source");
         var target = CreateProject("target");
@@ -23,20 +23,26 @@ public sealed class StagedProjectComparisonTests : IDisposable
 
         var sourceEndpoint = () => new SchemaCompareProjectEndpoint(
             Path.Combine(source, "Project.csproj"), Directory.GetFiles(source, "*.sql"), Provider);
-        var preview = StagedProjectComparison.Compare(
-            sourceEndpoint, Path.Combine(target, "Project.csproj"), Directory.GetFiles(target, "*.sql"), Provider);
+        var sourceCount = 0;
+        var preview = await StagedProjectComparison.CompareAsync(
+            () =>
+            {
+                sourceCount++;
+                return sourceEndpoint();
+            }, Path.Combine(target, "Project.csproj"), Directory.GetFiles(target, "*.sql"), Provider, "Debug", "AnyCPU");
 
+        Assert.Equal(1, sourceCount);
         Assert.Contains(preview.Files, f => f.RelativePath.EndsWith("NewTable.sql", StringComparison.OrdinalIgnoreCase) && f.Before == null && f.After != null);
         var child = Assert.Single(preview.Files, f => f.RelativePath == "Child.sql");
         Assert.Contains("FK_Child_Parent", Encoding.UTF8.GetString(child.After!.Value.Span), StringComparison.Ordinal);
         Assert.Contains(preview.Files, f => f.RelativePath == "Obsolete.sql" && f.Before != null && f.After == null);
-        Assert.Equal(originalChild, File.ReadAllText(Path.Combine(target, "Child.sql")));
+        Assert.Equal(originalChild, await File.ReadAllTextAsync(Path.Combine(target, "Child.sql")));
         Assert.True(File.Exists(Path.Combine(target, "Obsolete.sql")));
         Assert.False(File.Exists(Path.Combine(target, "dbo", "Tables", "NewTable.sql")));
     }
 
     [Fact]
-    public void Compare_MixedObjectFile_PreservesTheOtherObject()
+    public async Task Compare_MixedObjectFile_PreservesTheOtherObject()
     {
         var source = CreateProject("source");
         var target = CreateProject("target");
@@ -47,18 +53,18 @@ public sealed class StagedProjectComparisonTests : IDisposable
         var endpoint = () => new SchemaCompareProjectEndpoint(
             Path.Combine(source, "Project.csproj"), Directory.GetFiles(source, "*.sql"), Provider);
 
-        var preview = StagedProjectComparison.Compare(
-            endpoint, Path.Combine(target, "Project.csproj"), Directory.GetFiles(target, "*.sql"), Provider);
+        var preview = await StagedProjectComparison.CompareAsync(
+            endpoint, Path.Combine(target, "Project.csproj"), Directory.GetFiles(target, "*.sql"), Provider, "Debug", "AnyCPU");
 
         var change = Assert.Single(preview.Files, f => f.RelativePath == "Mixed.sql");
         var stagedText = Encoding.UTF8.GetString(change.After!.Value.Span);
         Assert.Contains("Second", stagedText, StringComparison.Ordinal);
         Assert.Contains("Added", stagedText, StringComparison.Ordinal);
-        Assert.Equal(original, File.ReadAllText(Path.Combine(target, "Mixed.sql")));
+        Assert.Equal(original, await File.ReadAllTextAsync(Path.Combine(target, "Mixed.sql")));
     }
 
     [Fact]
-    public void Compare_RejectsInputsOutsideProject()
+    public async Task Compare_RejectsInputsOutsideProject()
     {
         var source = CreateProject("source");
         var target = CreateProject("target");
@@ -66,14 +72,14 @@ public sealed class StagedProjectComparisonTests : IDisposable
         var endpoint = () => new SchemaCompareProjectEndpoint(
             Path.Combine(source, "Project.csproj"), Directory.GetFiles(source, "*.sql"), Provider);
 
-        var exception = Assert.Throws<InvalidOperationException>(() => StagedProjectComparison.Compare(
-            endpoint, Path.Combine(target, "Project.csproj"), Directory.GetFiles(source, "*.sql"), Provider));
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => StagedProjectComparison.CompareAsync(
+            endpoint, Path.Combine(target, "Project.csproj"), Directory.GetFiles(source, "*.sql"), Provider, "Debug", "AnyCPU"));
 
         Assert.Contains("outside the project directory", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void Compare_RejectsCollisionWithNonInputFile()
+    public async Task Compare_RejectsCollisionWithNonInputFile()
     {
         var source = CreateProject("source");
         var target = CreateProject("target");
@@ -84,15 +90,15 @@ public sealed class StagedProjectComparisonTests : IDisposable
         var endpoint = () => new SchemaCompareProjectEndpoint(
             Path.Combine(source, "Project.csproj"), Directory.GetFiles(source, "*.sql"), Provider);
 
-        var exception = Assert.Throws<InvalidOperationException>(() => StagedProjectComparison.Compare(
-            endpoint, Path.Combine(target, "Project.csproj"), [], Provider));
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => StagedProjectComparison.CompareAsync(
+            endpoint, Path.Combine(target, "Project.csproj"), [], Provider, "Debug", "AnyCPU"));
 
         Assert.Contains("overwrite an existing path", exception.Message, StringComparison.Ordinal);
-        Assert.Equal("unrelated content", File.ReadAllText(Path.Combine(collisionDirectory, "NewTable.sql")));
+        Assert.Equal("unrelated content", await File.ReadAllTextAsync(Path.Combine(collisionDirectory, "NewTable.sql")));
     }
 
     [Fact]
-    public void Compare_RejectsFileBlockingGeneratedDirectory()
+    public async Task Compare_RejectsFileBlockingGeneratedDirectory()
     {
         var source = CreateProject("source");
         var target = CreateProject("target");
@@ -101,15 +107,15 @@ public sealed class StagedProjectComparisonTests : IDisposable
         var endpoint = () => new SchemaCompareProjectEndpoint(
             Path.Combine(source, "Project.csproj"), Directory.GetFiles(source, "*.sql"), Provider);
 
-        var exception = Assert.Throws<InvalidOperationException>(() => StagedProjectComparison.Compare(
-            endpoint, Path.Combine(target, "Project.csproj"), [], Provider));
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => StagedProjectComparison.CompareAsync(
+            endpoint, Path.Combine(target, "Project.csproj"), [], Provider, "Debug", "AnyCPU"));
 
         Assert.Contains("directory is required", exception.Message, StringComparison.Ordinal);
-        Assert.Equal("unrelated content", File.ReadAllText(Path.Combine(target, "dbo")));
+        Assert.Equal("unrelated content", await File.ReadAllTextAsync(Path.Combine(target, "dbo")));
     }
 
     [Fact]
-    public void Compare_RejectsObjectNamesContainingPathSeparators()
+    public async Task Compare_RejectsObjectNamesContainingPathSeparators()
     {
         var source = CreateProject("source");
         var target = CreateProject("target");
@@ -117,8 +123,8 @@ public sealed class StagedProjectComparisonTests : IDisposable
         var endpoint = () => new SchemaCompareProjectEndpoint(
             Path.Combine(source, "Project.csproj"), Directory.GetFiles(source, "*.sql"), Provider);
 
-        var exception = Assert.Throws<InvalidOperationException>(() => StagedProjectComparison.Compare(
-            endpoint, Path.Combine(target, "Project.csproj"), [], Provider));
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => StagedProjectComparison.CompareAsync(
+            endpoint, Path.Combine(target, "Project.csproj"), [], Provider, "Debug", "AnyCPU"));
 
         Assert.Contains("path characters", exception.Message, StringComparison.Ordinal);
     }
@@ -135,7 +141,7 @@ public sealed class StagedProjectComparisonTests : IDisposable
     {
         var directory = Path.Combine(root, name);
         Directory.CreateDirectory(directory);
-        File.WriteAllText(Path.Combine(directory, "Project.csproj"), "<Project Sdk=\"MSBuild.Sdk.SqlProj/4.4.0\" />");
+        File.WriteAllText(Path.Combine(directory, "Project.csproj"), "<Project Sdk=\"MSBuild.Sdk.SqlProj/4.4.0\"><PropertyGroup><TargetFramework>net8.0</TargetFramework><SqlServerVersion>Sql170</SqlServerVersion></PropertyGroup></Project>");
         return directory;
     }
 

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Xml.Linq;
+using DacFXToolLib.Common;
 
 namespace DacFXToolLib;
 
@@ -19,6 +20,12 @@ public sealed class EvaluatedSqlProject
     private static readonly HashSet<string> SupportedVersions = new(StringComparer.OrdinalIgnoreCase)
     {
         "Sql120", "Sql130", "Sql140", "Sql150", "Sql160", "Sql170",
+    };
+
+    private static readonly HashSet<string> SupportedTargetFrameworks = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "net8.0",
+        "netstandard2.0",
     };
 
     private EvaluatedSqlProject(string projectPath, string configuration, string platform, string provider, string projectHash, IReadOnlyList<string> files)
@@ -46,8 +53,8 @@ public sealed class EvaluatedSqlProject
     public static async Task<EvaluatedSqlProject> LoadAsync(string projectPath, string configuration, string platform, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(projectPath);
-        ArgumentException.ThrowIfNullOrWhiteSpace(configuration);
-        ArgumentException.ThrowIfNullOrWhiteSpace(platform);
+        ValidateMSBuildLiteral(configuration, nameof(configuration));
+        ValidateMSBuildLiteral(platform, nameof(platform));
         projectPath = Path.GetFullPath(projectPath);
         var directory = Path.GetDirectoryName(projectPath) ?? throw new InvalidOperationException("The project has no parent directory.");
         var projectBytes = await File.ReadAllBytesAsync(projectPath, cancellationToken).ConfigureAwait(false);
@@ -67,12 +74,24 @@ public sealed class EvaluatedSqlProject
         startInfo.ArgumentList.Add("msbuild");
         startInfo.ArgumentList.Add(projectPath);
         startInfo.ArgumentList.Add("-nologo");
+        startInfo.ArgumentList.Add("-noAutoResponse");
         startInfo.ArgumentList.Add("-getProperty:UsingMSBuildSdkSqlProj,SqlServerVersion,Configuration,Platform,CustomBeforeNoTargetsProps,CustomAfterNoTargetsProps");
         startInfo.ArgumentList.Add("-getItem:Content,PreDeploy,PostDeploy,ProjectReference,PackageReference,SqlCmdVariable,ArtifactReference");
         startInfo.ArgumentList.Add($"-property:Configuration={configuration}");
         startInfo.ArgumentList.Add($"-property:Platform={platform}");
         startInfo.ArgumentList.Add("-property:BuildingInsideVisualStudio=true");
         startInfo.Environment.Remove(DacFXToolLib.Common.ProjectUpdatePreview.ConnectionEnvironmentVariable);
+        foreach (var name in startInfo.Environment.Keys
+            .Where(name => name.StartsWith("MSBuild", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("CustomBefore", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("CustomAfter", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("DOTNET_MSBUILD_SDK_RESOLVER_", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("DirectoryBuildPropsPath", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("DirectoryBuildTargetsPath", StringComparison.OrdinalIgnoreCase))
+            .ToArray())
+        {
+            startInfo.Environment.Remove(name);
+        }
 
         using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start MSBuild to evaluate the SQL project.");
         var outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
@@ -92,26 +111,26 @@ public sealed class EvaluatedSqlProject
             || !string.Equals(ReadProperty(properties, "Configuration"), configuration, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(ReadProperty(properties, "Platform"), platform, StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException("The project could not be evaluated with the active configuration and platform.");
+            throw new UnsupportedSqlProjectException("The project could not be evaluated with the active configuration and platform.");
         }
 
         if (!string.IsNullOrEmpty(ReadProperty(properties, "CustomBeforeNoTargetsProps"))
             || !string.IsNullOrEmpty(ReadProperty(properties, "CustomAfterNoTargetsProps")))
         {
-            throw new InvalidOperationException("Custom SDK imports are not supported.");
+            throw new UnsupportedSqlProjectException("Custom SDK imports are not supported.");
         }
 
         var sqlVersion = ReadProperty(properties, "SqlServerVersion");
         if (!SupportedVersions.Contains(sqlVersion))
         {
-            throw new InvalidOperationException($"Unsupported SQL Server version: {sqlVersion}");
+            throw new UnsupportedSqlProjectException($"Unsupported SQL Server version: {sqlVersion}");
         }
 
         var unsupportedItem = new[] { "ProjectReference", "PackageReference", "SqlCmdVariable", "ArtifactReference" }
             .FirstOrDefault(type => items.GetProperty(type).GetArrayLength() != 0);
         if (unsupportedItem != null)
         {
-            throw new InvalidOperationException($"Projects with {unsupportedItem} items are not supported.");
+            throw new UnsupportedSqlProjectException($"Projects with {unsupportedItem} items are not supported.");
         }
 
         var deploymentScripts = ReadItemPaths(items, "PreDeploy")
@@ -130,7 +149,7 @@ public sealed class EvaluatedSqlProject
             if (Path.IsPathRooted(relativePath) || relativePath.Equals("..", StringComparison.Ordinal)
                 || relativePath.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
             {
-                throw new InvalidOperationException($"Linked or external SQL files are not supported: {file}");
+                throw new UnsupportedSqlProjectException($"Linked or external SQL files are not supported: {file}");
             }
 
             if (!File.Exists(file))
@@ -142,7 +161,7 @@ public sealed class EvaluatedSqlProject
             if (text.Contains("$(", StringComparison.Ordinal)
                 || System.Text.RegularExpressions.Regex.IsMatch(text, @"(?im)^\s*:(?:r|setvar)\b", System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)))
             {
-                throw new InvalidOperationException($"SQLCMD variables or includes are not supported: {file}");
+                throw new UnsupportedSqlProjectException($"SQLCMD variables or includes are not supported: {file}");
             }
 
             files.Add(file);
@@ -150,7 +169,7 @@ public sealed class EvaluatedSqlProject
 
         if (files.Distinct(StringComparer.OrdinalIgnoreCase).Count() != files.Count)
         {
-            throw new InvalidOperationException("The evaluated project contains duplicate SQL inputs.");
+            throw new UnsupportedSqlProjectException("The evaluated project contains duplicate SQL inputs.");
         }
 
         var currentProjectBytes = await File.ReadAllBytesAsync(projectPath, cancellationToken).ConfigureAwait(false);
@@ -178,14 +197,15 @@ public sealed class EvaluatedSqlProject
             || !string.Equals(sdk, "MSBuild.Sdk.SqlProj/4.4.0", StringComparison.OrdinalIgnoreCase)
             || project.Attributes().Any(attribute => attribute.Name.LocalName != "Sdk"))
         {
-            throw new InvalidOperationException("Only simple MSBuild.Sdk.SqlProj/4.4.0 projects are supported.");
+            throw new UnsupportedSqlProjectException("Only simple MSBuild.Sdk.SqlProj/4.4.0 projects are supported.");
         }
 
+        var properties = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         foreach (var group in project.Elements())
         {
             if (group.HasAttributes || (group.Name.LocalName != "PropertyGroup" && group.Name.LocalName != "ItemGroup"))
             {
-                throw new InvalidOperationException($"Unsupported project configuration in {projectPath}: {group.Name.LocalName}.");
+                throw new UnsupportedSqlProjectException($"Unsupported project configuration in {projectPath}: {group.Name.LocalName}.");
             }
 
             foreach (var item in group.Elements())
@@ -194,15 +214,47 @@ public sealed class EvaluatedSqlProject
                 {
                     if (!SupportedProperties.Contains(item.Name.LocalName) || item.HasAttributes || item.HasElements)
                     {
-                        throw new InvalidOperationException($"Unsupported project property: {item.Name.LocalName}.");
+                        throw new UnsupportedSqlProjectException($"Unsupported project property: {item.Name.LocalName}.");
                     }
+
+                    if (!properties.TryGetValue(item.Name.LocalName, out var values))
+                    {
+                        values = [];
+                        properties.Add(item.Name.LocalName, values);
+                    }
+
+                    values.Add(item.Value);
                 }
                 else if ((item.Name.LocalName != "PreDeploy" && item.Name.LocalName != "PostDeploy")
                     || item.HasElements || item.Attributes().Any(attribute => attribute.Name.LocalName != "Include"))
                 {
-                    throw new InvalidOperationException($"Unsupported project item: {item.Name.LocalName}.");
+                    throw new UnsupportedSqlProjectException($"Unsupported project item: {item.Name.LocalName}.");
                 }
             }
+        }
+
+        if (!properties.TryGetValue("TargetFramework", out var targetFrameworks)
+            || targetFrameworks.Count != 1
+            || !SupportedTargetFrameworks.Contains(targetFrameworks[0]))
+        {
+            throw new UnsupportedSqlProjectException("The project must declare one supported TargetFramework literal.");
+        }
+
+        if (!properties.TryGetValue("SqlServerVersion", out var sqlVersions)
+            || sqlVersions.Count != 1
+            || !SupportedVersions.Contains(sqlVersions[0]))
+        {
+            throw new UnsupportedSqlProjectException("The project must declare one supported SqlServerVersion literal.");
+        }
+    }
+
+    private static void ValidateMSBuildLiteral(string value, string name)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(value, name);
+        if (!string.Equals(value, value.Trim(), StringComparison.Ordinal)
+            || value.Any(character => !char.IsLetterOrDigit(character) && character is not '_' and not '.' and not '-' and not ' '))
+        {
+            throw new ArgumentException($"The {name} must be a plain MSBuild value.", name);
         }
     }
 
@@ -215,7 +267,7 @@ public sealed class EvaluatedSqlProject
                 var path = Path.Combine(current.FullName, name);
                 if (File.Exists(path))
                 {
-                    throw new InvalidOperationException($"Projects using {name} are not supported: {path}");
+                    throw new UnsupportedSqlProjectException($"Projects using {name} are not supported: {path}");
                 }
             }
         }
