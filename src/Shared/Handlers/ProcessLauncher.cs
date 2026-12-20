@@ -346,12 +346,15 @@ internal sealed class ProcessLauncher
 
     private static bool TryGetArchiveEntryPath(string directory, string entryName, out string path)
     {
-        path = Path.GetFullPath(Path.Combine(directory, entryName));
-        var relativePath = Path.GetRelativePath(directory, path);
-        return !Path.IsPathRooted(relativePath)
-            && !relativePath.Equals("..", StringComparison.Ordinal)
-            && !relativePath.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
-            && !relativePath.StartsWith($"..{Path.AltDirectorySeparatorChar}", StringComparison.Ordinal);
+        var root = Path.GetFullPath(directory);
+        if (!root.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+            && !root.EndsWith(Path.AltDirectorySeparatorChar.ToString(), StringComparison.Ordinal))
+        {
+            root += Path.DirectorySeparatorChar;
+        }
+
+        path = Path.GetFullPath(Path.Combine(root, entryName));
+        return path.StartsWith(root, StringComparison.OrdinalIgnoreCase);
     }
 
     private static void TryDeleteDirectory(string directory)
