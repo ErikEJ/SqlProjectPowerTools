@@ -378,7 +378,7 @@ internal static class Program
         {
             if (endpoint == null)
             {
-                new SchemaExtractor(connection).Extract(path, DacExtractTarget.SchemaObjectType);
+                new SchemaExtractor(connection).Extract(path, DacExtractTarget.DacPac);
                 endpoint = new SchemaCompareDacpacEndpoint(path);
             }
 
