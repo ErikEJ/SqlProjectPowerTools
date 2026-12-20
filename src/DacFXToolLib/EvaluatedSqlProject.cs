@@ -178,7 +178,7 @@ public sealed class EvaluatedSqlProject
                 throw new InvalidOperationException($"Evaluated project input does not exist: {file}");
             }
 
-            using var sqlStream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 4096, useAsync: true);
+            using var sqlStream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 4096, useAsync: true);
             using var reader = new StreamReader(sqlStream);
             var text = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
             if (text.Contains("$(", StringComparison.Ordinal)

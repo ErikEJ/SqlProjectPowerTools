@@ -15,7 +15,6 @@ public static class ProjectUpdateApplier
 {
     private const uint DeleteAccess = 0x00010000;
     private const uint GenericRead = 0x80000000;
-    private const uint GenericWrite = 0x40000000;
     private const uint FileShareRead = 0x00000001;
     private const uint OpenExisting = 3;
     private const int FileDispositionInfoClass = 4;
@@ -282,7 +281,7 @@ public static class ProjectUpdateApplier
 
     private static FileStream OpenForDeletion(string path)
     {
-        var handle = CreateFile(path, GenericRead | GenericWrite | DeleteAccess, FileShareRead, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
+        var handle = CreateFile(path, GenericRead | DeleteAccess, FileShareRead, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
         if (handle.IsInvalid)
         {
             var error = Marshal.GetLastWin32Error();
@@ -290,7 +289,7 @@ public static class ProjectUpdateApplier
             throw new Win32Exception(error, $"Could not open project input for deletion: {path}");
         }
 
-        return new FileStream(handle, FileAccess.ReadWrite);
+        return new FileStream(handle, FileAccess.Read);
     }
 
     private static void MarkForDeletion(SafeFileHandle handle)
