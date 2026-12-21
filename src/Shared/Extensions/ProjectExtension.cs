@@ -63,7 +63,27 @@ internal static class ProjectExtension
 #if SSMS
         return false;
 #else
-        return project.IsCapabilityMatch(VsixPackage.SdkProjCapability);
+        if (project.IsCapabilityMatch(VsixPackage.SdkProjCapability))
+        {
+            return true;
+        }
+
+        var path = project.FullPath;
+        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            var sdk = (string)XDocument.Load(path).Root?.Attribute("Sdk");
+            return string.Equals(sdk, "MSBuild.Sdk.SqlProj", StringComparison.OrdinalIgnoreCase)
+                || (sdk?.StartsWith("MSBuild.Sdk.SqlProj/", StringComparison.OrdinalIgnoreCase) ?? false);
+        }
+        catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException || exception is XmlException)
+        {
+            return false;
+        }
 #endif
     }
 

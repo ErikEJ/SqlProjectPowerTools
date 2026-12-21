@@ -47,15 +47,63 @@ public sealed class EvaluatedSqlProjectTests : IDisposable
         await Assert.ThrowsAsync<UnsupportedSqlProjectException>(() => EvaluatedSqlProject.LoadAsync(project, "Debug", "AnyCPU"));
     }
 
-    [Fact]
-    public async Task LoadAsync_RejectsUnverifiedSdkVersions()
+    [Theory]
+    [InlineData("Other.Sdk/5.0.1")]
+    [InlineData("MSBuild.Sdk.SqlProj/$(InjectedVersion)")]
+    [InlineData("MSBuild.Sdk.SqlProj/5.0.1;Other.Sdk/1.0")]
+    [InlineData("MSBuild.Sdk.SqlProj/")]
+    public async Task LoadAsync_RejectsInvalidSdkReferences(string sdk)
     {
         var project = CreateProject();
-        await File.WriteAllTextAsync(project, "<Project Sdk=\"MSBuild.Sdk.SqlProj/5.0.0\" />");
+        await File.WriteAllTextAsync(project, $"<Project Sdk=\"{sdk}\" />");
 
         var exception = await Assert.ThrowsAsync<UnsupportedSqlProjectException>(() => EvaluatedSqlProject.LoadAsync(project, "Debug", "AnyCPU"));
 
-        Assert.Contains("4.4.0", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("MSBuild.Sdk.SqlProj", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("1.0.0")]
+    [InlineData("2.0.0")]
+    [InlineData("3.2.0")]
+    [InlineData("4.4.0")]
+    [InlineData("5.0.1")]
+    public async Task LoadAsync_UsesSqlProjectSdkVersion(string version)
+    {
+        var project = CreateProject();
+        await File.WriteAllTextAsync(project, $"<Project Sdk=\"MSBuild.Sdk.SqlProj/{version}\"><PropertyGroup><TargetFramework>net8.0</TargetFramework><SqlServerVersion>Sql160</SqlServerVersion></PropertyGroup></Project>");
+        Write("Table.sql", "CREATE TABLE dbo.T (Id int);");
+
+        var result = await EvaluatedSqlProject.LoadAsync(project, "Debug", "AnyCPU");
+
+        Assert.Equal(Path.Combine(root, "Table.sql"), Assert.Single(result.Files));
+    }
+
+    [Fact]
+    public async Task LoadAsync_AcceptsPrereleaseSdkVersionBeforeProjectValidation()
+    {
+        var project = CreateProject();
+        await File.WriteAllTextAsync(project, "<Project Sdk=\"MSBuild.Sdk.SqlProj/99.0.0-preview.1+build.2\"><PropertyGroup><Unsupported>value</Unsupported></PropertyGroup></Project>");
+
+        var exception = await Assert.ThrowsAsync<UnsupportedSqlProjectException>(() => EvaluatedSqlProject.LoadAsync(project, "Debug", "AnyCPU"));
+
+        Assert.Contains("Unsupported project property", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("netcoreapp3.1")]
+    [InlineData("net6.0")]
+    [InlineData("net10.0")]
+    [InlineData("netstandard2.1")]
+    public async Task LoadAsync_UsesLiteralTargetFramework(string framework)
+    {
+        var project = CreateProject();
+        await File.WriteAllTextAsync(project, $"<Project Sdk=\"MSBuild.Sdk.SqlProj/4.4.0\"><PropertyGroup><TargetFramework>{framework}</TargetFramework><SqlServerVersion>Sql160</SqlServerVersion></PropertyGroup></Project>");
+        Write("Table.sql", "CREATE TABLE dbo.T (Id int);");
+
+        var result = await EvaluatedSqlProject.LoadAsync(project, "Debug", "AnyCPU");
+
+        Assert.Equal(Path.Combine(root, "Table.sql"), Assert.Single(result.Files));
     }
 
     [Fact]

@@ -26,9 +26,9 @@ namespace SqlProjectsPowerTools;
 [ProvideUIContextRule(
     UIContextGuid,
     name: "Auto load based on rules",
-    expression: "SdkProject | SqlprojProject | MicrosoftSdkProject ",
-    termNames: ["SdkProject", "SqlprojProject", "MicrosoftSdkProject"],
-    termValues: [$"ActiveProjectCapability:{SdkProjCapability}", "ActiveProjectBuildProperty:DSP=.*", $"ActiveProjectCapability:{MicrosoftSdkCapability}"])]
+    expression: "SdkProject | LegacySdkProject | SqlprojProject | MicrosoftSdkProject ",
+    termNames: ["SdkProject", "LegacySdkProject", "SqlprojProject", "MicrosoftSdkProject"],
+    termValues: [$"ActiveProjectCapability:{SdkProjCapability}", "ActiveProjectBuildProperty:UsingMSBuildSdkSqlProj=true", "ActiveProjectBuildProperty:DSP=.*", $"ActiveProjectCapability:{MicrosoftSdkCapability}"])]
 public sealed class VsixPackage : ToolkitPackage
 {
     public const string UIContextGuid = "E098D400-A841-4C88-9B7C-267EFA15A5E4";

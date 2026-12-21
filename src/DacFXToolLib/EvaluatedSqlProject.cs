@@ -22,12 +22,6 @@ public sealed class EvaluatedSqlProject
         "Sql120", "Sql130", "Sql140", "Sql150", "Sql160", "Sql170",
     };
 
-    private static readonly HashSet<string> SupportedTargetFrameworks = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "net8.0",
-        "netstandard2.0",
-    };
-
     private EvaluatedSqlProject(string projectPath, string configuration, string platform, string provider, string projectHash, IReadOnlyList<string> files, IReadOnlyList<string> deploymentScripts)
     {
         ProjectPath = projectPath;
@@ -237,10 +231,10 @@ public sealed class EvaluatedSqlProject
         var project = XDocument.Load(stream).Root ?? throw new InvalidOperationException("Invalid project XML.");
         var sdk = (string?)project.Attribute("Sdk");
         if (!string.Equals(project.Name.LocalName, "Project", StringComparison.Ordinal)
-            || !string.Equals(sdk, "MSBuild.Sdk.SqlProj/4.4.0", StringComparison.OrdinalIgnoreCase)
+            || !IsSupportedSdk(sdk)
             || project.Attributes().Any(attribute => attribute.Name.LocalName != "Sdk"))
         {
-            throw new UnsupportedSqlProjectException("Only simple MSBuild.Sdk.SqlProj/4.4.0 projects are supported.");
+            throw new UnsupportedSqlProjectException("Only simple MSBuild.Sdk.SqlProj projects are supported.");
         }
 
         var properties = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
@@ -278,7 +272,11 @@ public sealed class EvaluatedSqlProject
 
         if (!properties.TryGetValue("TargetFramework", out var targetFrameworks)
             || targetFrameworks.Count != 1
-            || !SupportedTargetFrameworks.Contains(targetFrameworks[0]))
+            || !System.Text.RegularExpressions.Regex.IsMatch(
+                targetFrameworks[0],
+                @"^net(?:standard|coreapp)?[0-9]+(?:\.[0-9]+)?(?:-[a-zA-Z0-9.]+)?$",
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.IgnoreCase,
+                TimeSpan.FromSeconds(1)))
         {
             throw new UnsupportedSqlProjectException("The project must declare one supported TargetFramework literal.");
         }
@@ -289,6 +287,23 @@ public sealed class EvaluatedSqlProject
         {
             throw new UnsupportedSqlProjectException("The project must declare one supported SqlServerVersion literal.");
         }
+    }
+
+    private static bool IsSupportedSdk(string? sdk)
+    {
+        const string name = "MSBuild.Sdk.SqlProj";
+        if (string.Equals(sdk, name, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return sdk != null
+            && sdk.StartsWith($"{name}/", StringComparison.OrdinalIgnoreCase)
+            && System.Text.RegularExpressions.Regex.IsMatch(
+                sdk[(name.Length + 1)..],
+                @"^[0-9]+(?:\.[0-9]+){0,3}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$",
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+                TimeSpan.FromSeconds(1));
     }
 
     private static void ValidateMSBuildLiteral(string value, string name)

@@ -76,6 +76,31 @@ public sealed class ProjectUpdateServiceTests : IDisposable
             ProjectUpdateService.PreviewAsync(Path.Combine(target, "Project.csproj"), "Debug", "AnyCPU", endpoint));
     }
 
+    [Theory]
+    [InlineData("1.0.0")]
+    [InlineData("3.2.0")]
+    [InlineData("4.4.0")]
+    [InlineData("5.0.1")]
+    [InlineData("")]
+    public async Task PreviewAsync_UsesSqlProjectSdkVersion(string version)
+    {
+        var source = CreateProject("source");
+        var target = CreateProject("target");
+        var sdk = string.IsNullOrEmpty(version) ? "MSBuild.Sdk.SqlProj" : $"MSBuild.Sdk.SqlProj/{version}";
+        await File.WriteAllTextAsync(Path.Combine(target, "Project.csproj"), $"<Project Sdk=\"{sdk}\"><PropertyGroup><TargetFramework>net8.0</TargetFramework><SqlServerVersion>Sql170</SqlServerVersion></PropertyGroup></Project>");
+        if (string.IsNullOrEmpty(version))
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "global.json"), "{\"msbuild-sdks\":{\"MSBuild.Sdk.SqlProj\":\"5.0.1\"}}");
+        }
+
+        Write(source, "First.sql", "CREATE TABLE dbo.First (Id int, Added int);");
+        Write(target, "First.sql", "CREATE TABLE dbo.First (Id int);");
+
+        var preview = await ProjectUpdateService.PreviewAsync(Path.Combine(target, "Project.csproj"), "Debug", "AnyCPU", () => Endpoint(source));
+
+        Assert.Equal("Change", Assert.Single(preview.Files).Action);
+    }
+
     [WindowsFact]
     public async Task ApplyAsync_WritesApprovedFilesAndKeepsOriginalsInBackup()
     {

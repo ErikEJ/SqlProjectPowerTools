@@ -54,6 +54,12 @@ public static class StagedProjectComparison
         {
             var stagedProject = Path.Combine(stagingDirectory, Path.GetFileName(projectPath));
             File.Copy(projectPath, stagedProject);
+            var globalJson = FindGlobalJson(projectDirectory);
+            var globalJsonBytes = globalJson == null
+                ? System.Text.Encoding.UTF8.GetBytes("{}")
+                : await File.ReadAllBytesAsync(globalJson).ConfigureAwait(false);
+            var stagedGlobalJson = Path.Combine(stagingDirectory, "global.json");
+            await File.WriteAllBytesAsync(stagedGlobalJson, globalJsonBytes).ConfigureAwait(false);
             var originals = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
             var stagedFiles = new List<string>();
             var stagedDeploymentScripts = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
@@ -138,10 +144,23 @@ public static class StagedProjectComparison
                     throw new InvalidOperationException("DacFx unexpectedly modified the staged project file.");
                 }
 
+                var stagedGlobalJsonBytes = await File.ReadAllBytesAsync(stagedGlobalJson).ConfigureAwait(false);
+                var currentGlobalJson = FindGlobalJson(projectDirectory);
+                var currentGlobalJsonBytes = currentGlobalJson == null
+                    ? System.Text.Encoding.UTF8.GetBytes("{}")
+                    : await File.ReadAllBytesAsync(currentGlobalJson).ConfigureAwait(false);
+                if (!globalJsonBytes.AsSpan().SequenceEqual(stagedGlobalJsonBytes)
+                    || !string.Equals(globalJson, currentGlobalJson, StringComparison.OrdinalIgnoreCase)
+                    || !globalJsonBytes.AsSpan().SequenceEqual(currentGlobalJsonBytes))
+                {
+                    throw new InvalidOperationException("The SDK configuration changed during comparison.");
+                }
+
                 staged.Clear();
                 foreach (var file in Directory.EnumerateFiles(stagingDirectory, "*", SearchOption.AllDirectories))
                 {
-                    if (string.Equals(file, stagedProject, StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(file, stagedProject, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(file, stagedGlobalJson, StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
                     }
@@ -245,6 +264,20 @@ public static class StagedProjectComparison
         {
             Directory.Delete(stagingDirectory, true);
         }
+    }
+
+    private static string? FindGlobalJson(string directory)
+    {
+        for (var current = new DirectoryInfo(directory); current != null; current = current.Parent)
+        {
+            var path = Path.Combine(current.FullName, "global.json");
+            if (File.Exists(path))
+            {
+                return path;
+            }
+        }
+
+        return null;
     }
 
     private static void ValidateDifferenceNames(SchemaDifference difference)
