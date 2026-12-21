@@ -53,7 +53,7 @@ public static class ProjectUpdateService
         var project = await EvaluatedSqlProject.LoadAsync(projectPath, configuration, platform, cancellationToken).ConfigureAwait(false);
         var inputs = await ReadInputsAsync(project.Files, cancellationToken).ConfigureAwait(false);
         var staged = await StagedProjectComparison.CompareAsync(
-            source, project.ProjectPath, project.Files, project.SchemaProvider, configuration, platform).ConfigureAwait(false);
+            source, project.ProjectPath, project.Files, project.SchemaProvider, configuration, platform, project.DeploymentScripts).ConfigureAwait(false);
         var currentProject = await EvaluatedSqlProject.LoadAsync(project.ProjectPath, configuration, platform, cancellationToken).ConfigureAwait(false);
         var currentInputs = await ReadInputsAsync(currentProject.Files, cancellationToken).ConfigureAwait(false);
         if (!string.Equals(project.ProjectHash, currentProject.ProjectHash, StringComparison.Ordinal)

@@ -45,6 +45,10 @@ public static class ProjectUpdateApplier
         var projectDirectory = Path.GetDirectoryName(approved.ProjectPath) ?? throw new InvalidOperationException("The project has no parent directory.");
         var backupDirectory = Path.Combine(Path.GetFullPath(backupRoot), Guid.NewGuid().ToString("N"));
         ValidateBackupDirectory(projectDirectory, backupDirectory);
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new PlatformNotSupportedException("Applying project updates is supported only on Windows.");
+        }
 
         var streams = new Dictionary<string, FileStream>(StringComparer.OrdinalIgnoreCase);
         var applied = new List<StagedProjectFileChange>();
@@ -70,6 +74,10 @@ public static class ProjectUpdateApplier
                     : new FileStream(input.Path, FileMode.Open, access, FileShare.Read);
                 streams.Add(input.Path, stream);
                 EnsureHash(stream, input.Hash, input.Path);
+                if (writable.Contains(input.Path) && !deleted.Contains(input.Path))
+                {
+                    EnsureSingleLink(stream.SafeFileHandle, input.Path);
+                }
             }
 
             await EnsureEvaluatedInputsAsync(
@@ -147,6 +155,7 @@ public static class ProjectUpdateApplier
                 {
                     var stream = streams[destination];
                     EnsureBytes(stream, file.Before.Value, destination);
+                    EnsureSingleLink(stream.SafeFileHandle, destination);
                     applied.Add(file);
                     Write(stream, file.After.Value);
                 }
@@ -301,6 +310,19 @@ public static class ProjectUpdateApplier
         }
     }
 
+    private static void EnsureSingleLink(SafeFileHandle handle, string path)
+    {
+        if (!GetFileInformationByHandle(handle, out var information))
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), $"Could not check project input links: {path}");
+        }
+
+        if (information.NumberOfLinks != 1)
+        {
+            throw new InvalidOperationException($"Hard-linked project inputs cannot be updated: {path}");
+        }
+    }
+
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFile(
         string fileName,
@@ -318,6 +340,18 @@ public static class ProjectUpdateApplier
         int fileInformationClass,
         ref FileDispositionInfo fileInformation,
         uint bufferSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle fileHandle, out FileInformation fileInformation);
+
+    [StructLayout(LayoutKind.Explicit, Size = 52)]
+    private struct FileInformation
+    {
+        [field: FieldOffset(40)]
+        public uint NumberOfLinks { get; }
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct FileDispositionInfo

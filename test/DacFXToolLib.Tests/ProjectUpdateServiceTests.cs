@@ -76,7 +76,7 @@ public sealed class ProjectUpdateServiceTests : IDisposable
             ProjectUpdateService.PreviewAsync(Path.Combine(target, "Project.csproj"), "Debug", "AnyCPU", endpoint));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task ApplyAsync_WritesApprovedFilesAndKeepsOriginalsInBackup()
     {
         var source = CreateProject("source");
@@ -98,6 +98,82 @@ public sealed class ProjectUpdateServiceTests : IDisposable
         Assert.Equal(original, await File.ReadAllTextAsync(Path.Combine(result.BackupDirectory, "Files", "First.sql")));
         Assert.Equal(obsolete, await File.ReadAllTextAsync(Path.Combine(result.BackupDirectory, "Files", "Obsolete.sql")));
         Assert.True(File.Exists(Path.Combine(result.BackupDirectory, "manifest.json")));
+    }
+
+    [WindowsFact]
+    public async Task ApplyAsync_RejectsHardLinkedInputBeforeWriting()
+    {
+        var source = CreateProject("source");
+        var target = CreateProject("target");
+        Write(source, "First.sql", "CREATE TABLE dbo.First (Id int, Added int);");
+        var original = "CREATE TABLE dbo.First (Id int);";
+        Write(target, "First.sql", original);
+        var external = Path.Combine(root, "external.sql");
+        var targetFile = Path.Combine(target, "First.sql");
+        var startInfo = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            Arguments = $"/d /c mklink /H \"{external}\" \"{targetFile}\"",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        using var process = System.Diagnostics.Process.Start(startInfo)
+            ?? throw new InvalidOperationException("Unable to create the test hard link.");
+        await process.WaitForExitAsync();
+        Assert.Equal(0, process.ExitCode);
+        var endpoint = () => Endpoint(source);
+        var preview = await ProjectUpdateService.PreviewAsync(Path.Combine(target, "Project.csproj"), "Debug", "AnyCPU", endpoint);
+        var backupRoot = Path.Combine(root, "backups");
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => ProjectUpdateApplier.ApplyAsync(preview, endpoint, backupRoot));
+
+        Assert.Contains("Hard-linked", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(original, await File.ReadAllTextAsync(targetFile));
+        Assert.Equal(original, await File.ReadAllTextAsync(external));
+        Assert.False(Directory.Exists(backupRoot));
+    }
+
+    [Fact]
+    public async Task ApplyAsync_RejectsNonWindowsBeforeWriting()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var source = CreateProject("source");
+        var target = CreateProject("target");
+        Write(source, "First.sql", "CREATE TABLE dbo.First (Id int, Added int);");
+        var original = "CREATE TABLE dbo.First (Id int);";
+        Write(target, "First.sql", original);
+        var endpoint = () => Endpoint(source);
+        var preview = await ProjectUpdateService.PreviewAsync(Path.Combine(target, "Project.csproj"), "Debug", "AnyCPU", endpoint);
+        var backupRoot = Path.Combine(root, "backups");
+
+        await Assert.ThrowsAsync<PlatformNotSupportedException>(() => ProjectUpdateApplier.ApplyAsync(preview, endpoint, backupRoot));
+
+        Assert.Equal(original, await File.ReadAllTextAsync(Path.Combine(target, "First.sql")));
+        Assert.False(Directory.Exists(backupRoot));
+    }
+
+    [Theory]
+    [InlineData("PreDeploy", "Pre-Deployment")]
+    [InlineData("PostDeploy", "Post-Deployment")]
+    public async Task PreviewAsync_PreservesDeploymentScripts(string itemType, string folder)
+    {
+        var source = CreateProject("source");
+        var target = CreateProject("target", $"<ItemGroup><{itemType} Include=\"{folder}/Script.sql\" /></ItemGroup>");
+        Write(source, "First.sql", "CREATE TABLE dbo.First (Id int, Added int);");
+        Write(target, "First.sql", "CREATE TABLE dbo.First (Id int);");
+        var scriptDirectory = Directory.CreateDirectory(Path.Combine(target, folder)).FullName;
+        const string script = "PRINT 'deployment';";
+        Write(scriptDirectory, "Script.sql", script);
+
+        var preview = await ProjectUpdateService.PreviewAsync(Path.Combine(target, "Project.csproj"), "Debug", "AnyCPU", () => Endpoint(source));
+
+        Assert.Single(preview.Files);
+        Assert.Equal("First.sql", preview.Files[0].Path);
+        Assert.Equal(script, await File.ReadAllTextAsync(Path.Combine(scriptDirectory, "Script.sql")));
     }
 
     [WindowsFact]
@@ -238,7 +314,7 @@ public sealed class ProjectUpdateServiceTests : IDisposable
         {
             if (!OperatingSystem.IsWindows())
             {
-                Skip = "This test uses Windows directory permissions.";
+                Skip = "This test requires Windows.";
             }
         }
     }

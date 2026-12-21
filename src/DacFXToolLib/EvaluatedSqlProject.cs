@@ -28,7 +28,7 @@ public sealed class EvaluatedSqlProject
         "netstandard2.0",
     };
 
-    private EvaluatedSqlProject(string projectPath, string configuration, string platform, string provider, string projectHash, IReadOnlyList<string> files)
+    private EvaluatedSqlProject(string projectPath, string configuration, string platform, string provider, string projectHash, IReadOnlyList<string> files, IReadOnlyList<string> deploymentScripts)
     {
         ProjectPath = projectPath;
         Configuration = configuration;
@@ -36,6 +36,7 @@ public sealed class EvaluatedSqlProject
         SchemaProvider = provider;
         ProjectHash = projectHash;
         Files = files;
+        DeploymentScripts = deploymentScripts;
     }
 
     public string ProjectPath { get; }
@@ -49,6 +50,8 @@ public sealed class EvaluatedSqlProject
     public string ProjectHash { get; }
 
     public IReadOnlyList<string> Files { get; }
+
+    public IReadOnlyList<string> DeploymentScripts { get; }
 
     public static async Task<EvaluatedSqlProject> LoadAsync(string projectPath, string configuration, string platform, CancellationToken cancellationToken = default)
     {
@@ -220,7 +223,7 @@ public sealed class EvaluatedSqlProject
 
         files.Sort(StringComparer.OrdinalIgnoreCase);
         var provider = $"Microsoft.Data.Tools.Schema.Sql.{sqlVersion}DatabaseSchemaProvider";
-        return new EvaluatedSqlProject(projectPath, configuration, platform, provider, Convert.ToHexString(SHA256.HashData(projectBytes)), files);
+        return new EvaluatedSqlProject(projectPath, configuration, platform, provider, Convert.ToHexString(SHA256.HashData(projectBytes)), files, deploymentScripts.ToArray());
     }
 
     private static string ReadProperty(JsonElement properties, string name) => properties.GetProperty(name).GetString() ?? string.Empty;

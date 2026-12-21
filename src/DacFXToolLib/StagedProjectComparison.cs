@@ -17,6 +17,19 @@ public static class StagedProjectComparison
         string configuration,
         string platform)
     {
+        var project = await EvaluatedSqlProject.LoadAsync(projectPath, configuration, platform).ConfigureAwait(false);
+        return await CompareAsync(sourceFactory, projectPath, sourceFiles, schemaProvider, configuration, platform, project.DeploymentScripts).ConfigureAwait(false);
+    }
+
+    internal static async Task<StagedProjectComparisonResult> CompareAsync(
+        Func<SchemaCompareEndpoint> sourceFactory,
+        string projectPath,
+        IReadOnlyCollection<string> sourceFiles,
+        string schemaProvider,
+        string configuration,
+        string platform,
+        IReadOnlyCollection<string> deploymentScripts)
+    {
         ArgumentNullException.ThrowIfNull(sourceFactory);
         ArgumentException.ThrowIfNullOrWhiteSpace(projectPath);
         ArgumentNullException.ThrowIfNull(sourceFiles);
@@ -43,6 +56,17 @@ public static class StagedProjectComparison
             File.Copy(projectPath, stagedProject);
             var originals = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
             var stagedFiles = new List<string>();
+            var stagedDeploymentScripts = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var script in deploymentScripts)
+            {
+                var relativePath = GetSafeRelativePath(projectDirectory, script);
+                var bytes = await File.ReadAllBytesAsync(script).ConfigureAwait(false);
+                stagedDeploymentScripts.Add(relativePath, bytes);
+                var stagedScript = Path.Combine(stagingDirectory, relativePath);
+                Directory.CreateDirectory(Path.GetDirectoryName(stagedScript)!);
+                await File.WriteAllBytesAsync(stagedScript, bytes).ConfigureAwait(false);
+            }
 
             foreach (var file in sourceFiles)
             {
@@ -123,12 +147,28 @@ public static class StagedProjectComparison
                     }
 
                     var relativePath = GetSafeRelativePath(stagingDirectory, file);
+                    if (stagedDeploymentScripts.TryGetValue(relativePath, out var scriptBytes))
+                    {
+                        var currentScriptBytes = await File.ReadAllBytesAsync(file).ConfigureAwait(false);
+                        if (!scriptBytes.AsSpan().SequenceEqual(currentScriptBytes))
+                        {
+                            throw new InvalidOperationException($"DacFx unexpectedly modified a staged deployment script: {relativePath}");
+                        }
+
+                        continue;
+                    }
+
                     if (!string.Equals(Path.GetExtension(relativePath), ".sql", StringComparison.OrdinalIgnoreCase))
                     {
                         throw new InvalidOperationException($"Unexpected staged file: {relativePath}");
                     }
 
                     staged.Add(relativePath, await File.ReadAllBytesAsync(file).ConfigureAwait(false));
+                }
+
+                if (stagedDeploymentScripts.Keys.Any(path => !File.Exists(Path.Combine(stagingDirectory, path))))
+                {
+                    throw new InvalidOperationException("DacFx unexpectedly removed a staged deployment script.");
                 }
 
                 var stagedTarget = new SchemaCompareProjectEndpoint(
