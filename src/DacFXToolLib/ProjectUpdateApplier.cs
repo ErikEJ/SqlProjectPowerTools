@@ -347,7 +347,7 @@ public static class ProjectUpdateApplier
     private static extern bool GetFileInformationByHandle(SafeFileHandle fileHandle, out FileInformation fileInformation);
 
     [StructLayout(LayoutKind.Explicit, Size = 52)]
-    private struct FileInformation
+    private readonly struct FileInformation
     {
         [field: FieldOffset(40)]
         public uint NumberOfLinks { get; }
