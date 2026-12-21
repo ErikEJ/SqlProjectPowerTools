@@ -65,9 +65,13 @@ To use visual schema compare:
 2. Select **SQL Project Power Tools > Visual Schema Compare (preview)...**
 3. Choose your comparison source database and target direction
 4. Review the differences in the visual schema compare tool window
-5. Apply the changes as needed
+5. For a supported database-to-project comparison, review **Project Files** and select **Apply to project**
 
-This is especially useful when working in teams or managing multiple environments.
+Project updates currently support simple `MSBuild.Sdk.SqlProj` projects in Visual Studio only. Projects with references, SQLCMD variables, linked files, custom imports, explicit SQL item management, or other unsupported properties are blocked. Database settings are not applied.
+
+Applying updates all displayed additions, changes, and deletions after confirmation; it can overwrite or delete local project changes and is not a three-way merge. Save open project and SQL documents when prompted. If the project or database changes after the preview, run the comparison again. Original files and a manifest are backed up outside the project, and the backup location is shown after applying. Review the files and rebuild result before committing changes.
+
+Project-to-database comparisons and other project types remain read-only.
 
 ## Analyzing Your Code
 

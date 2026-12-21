@@ -20,6 +20,22 @@ public static class ResultDeserializer
         throw new InvalidOperationException($"Unable to deserialize visual compare result from file: {jsonFilePath}");
     }
 
+    public static ProjectUpdatePreview BuildProjectUpdatePreview(string jsonFilePath)
+    {
+        var json = File.ReadAllText(jsonFilePath, Encoding.UTF8);
+        return TryRead(json, out ProjectUpdatePreview result)
+            ? result
+            : throw new InvalidOperationException($"Unable to deserialize project update preview: {jsonFilePath}");
+    }
+
+    public static ProjectUpdateResult BuildProjectUpdateResult(string jsonFilePath)
+    {
+        var json = File.ReadAllText(jsonFilePath, Encoding.UTF8);
+        return TryRead(json, out ProjectUpdateResult result)
+            ? result
+            : throw new InvalidOperationException($"Unable to deserialize project update result: {jsonFilePath}");
+    }
+
     public static IList<IssueTypeModel> BuildRulesResult(string jsonFilePath)
     {
         var json = File.ReadAllText(jsonFilePath, Encoding.UTF8);

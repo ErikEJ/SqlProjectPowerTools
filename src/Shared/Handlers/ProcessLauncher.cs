@@ -5,6 +5,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
 using DacFXToolLib.Common;
@@ -14,18 +15,15 @@ namespace SqlProjectsPowerTools;
 internal sealed class ProcessLauncher
 {
     private readonly string toolFolder;
-    private readonly string toolRoot;
     private readonly string exeName;
     private readonly string zipName;
 
     public ProcessLauncher()
     {
         var versionSuffix = FileVersionInfo.GetVersionInfo(typeof(VsixPackage).Assembly.Location).FileVersion;
-        toolFolder = $"dacfxtool.";
         exeName = $"dacfxtool.dll";
         zipName = $"dacfxtool.exe.zip";
-        toolRoot = toolFolder;
-        toolFolder += versionSuffix;
+        toolFolder = $"dacfxtool.{versionSuffix}.";
     }
 
     public async Task<IList<TableModel>> GetTablesAsync(string connectionString, DatabaseType databaseType)
@@ -81,6 +79,14 @@ internal sealed class ProcessLauncher
 
         return filePath;
     }
+
+    public async Task<string> GetProjectUpdatePreviewAsync(string projectPath, string configuration, string platform, string connectionString)
+    {
+        var arguments = "projectpreview " + Quote(projectPath) + " " + Quote(configuration) + " " + Quote(platform);
+        return await RunProjectUpdateAsync(arguments, connectionString);
+    }
+
+    public async Task<string> ApplyProjectUpdateAsync(string previewPath, string connectionString) => await RunProjectUpdateAsync("projectapply " + Quote(previewPath), connectionString);
 
     public async Task<string> GetDatabaseSettingsAsync(string connectionString, bool useDbScopedConfigOnOffWorkaround)
     {
@@ -171,7 +177,22 @@ internal sealed class ProcessLauncher
         return "\"" + escaped + "\"";
     }
 
-    private static async Task<string> RunProcessAsync(ProcessStartInfo startInfo) => await ExternalProcessLauncher.RunProcessAsync(startInfo);
+    private static async Task<string> RunProcessAsync(ProcessStartInfo startInfo)
+        => await ExternalProcessLauncher.RunProcessAsync(startInfo);
+
+    private async Task<string> RunProjectUpdateAsync(string arguments, string connectionString)
+    {
+        var startInfo = await CreateStartInfoAsync(arguments);
+        startInfo.EnvironmentVariables[ProjectUpdatePreview.ConnectionEnvironmentVariable] = connectionString;
+        var output = await RunProcessAsync(startInfo);
+        const string unsupportedPrefix = "UnsupportedProject:";
+        if (output.StartsWith(unsupportedPrefix, StringComparison.Ordinal))
+        {
+            throw new UnsupportedSqlProjectException(output.Substring(unsupportedPrefix.Length).Trim());
+        }
+
+        return ResultDeserializer.BuildDiagramResult(output);
+    }
 
     private async Task<string> GetDiagramInternalAsync(string arguments)
     {
@@ -209,7 +230,7 @@ internal sealed class ProcessLauncher
             throw new InvalidOperationException($"Reverse engineer error: Unable to launch 'dotnet' version {version}. Do you have the runtime installed? Check with 'dotnet --list-runtimes'");
         }
 
-        var launchPath = DropNetCoreFiles();
+        var launchPath = await Task.Run(DropNetCoreFiles);
 
         var startInfo = new ProcessStartInfo
         {
@@ -241,47 +262,79 @@ internal sealed class ProcessLauncher
 
     private string DropNetCoreFiles()
     {
-        var toDir = Path.Combine(Path.GetTempPath(), toolFolder);
         var fromDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
 
         Debug.Assert(fromDir != null, nameof(fromDir) + " != null");
-        Debug.Assert(toDir != null, nameof(toDir) + " != null");
-
-        var fullPath = Path.Combine(toDir, exeName);
-
-        if (Directory.Exists(toDir)
-            && File.Exists(fullPath)
-            && Directory.EnumerateFiles(toDir, "*", SearchOption.TopDirectoryOnly).Count() >= 97)
+        var zipPath = Path.Combine(fromDir, zipName);
+        string archiveHash;
+        using (var hash = SHA256.Create())
+        using (var stream = File.OpenRead(zipPath))
         {
-            return fullPath;
+            archiveHash = BitConverter.ToString(hash.ComputeHash(stream));
         }
 
-        if (Directory.Exists(toDir))
+        var cacheRoot = Path.Combine(Path.GetTempPath(), toolFolder + archiveHash);
+        using (var archive = ZipFile.OpenRead(zipPath))
         {
-            Directory.Delete(toDir, true);
-        }
-
-        Directory.CreateDirectory(toDir);
-
-        using (var archive = ZipFile.Open(Path.Combine(fromDir, zipName), ZipArchiveMode.Read))
-        {
-            archive.ExtractToDirectory(toDir, true);
-        }
-
-        var dirs = Directory.GetDirectories(Path.GetTempPath(), toolRoot + "*");
-
-        foreach (var dir in dirs.Where(dir => !dir.Equals(toDir, StringComparison.Ordinal)))
-        {
-            try
+            if (archive.Entries.Any(entry => !TryGetArchiveEntryPath(cacheRoot, entry.FullName, out _)))
             {
-                Directory.Delete(dir, true);
+                throw new InvalidDataException("The CLI archive contains an invalid entry path.");
             }
-            catch
+
+            if (IsValidCache(cacheRoot, archive, archiveHash))
             {
-                // Ignore
+                return Path.Combine(cacheRoot, exeName);
             }
+
+            if (Directory.Exists(cacheRoot))
+            {
+                Directory.Delete(cacheRoot, true);
+            }
+
+            Directory.CreateDirectory(cacheRoot);
+            archive.ExtractToDirectory(cacheRoot);
+            File.WriteAllText(Path.Combine(cacheRoot, ".archive-sha256"), archiveHash);
+            return Path.Combine(cacheRoot, exeName);
+        }
+    }
+
+    private static bool IsValidCache(string directory, ZipArchive archive, string archiveHash)
+    {
+        var markerPath = Path.Combine(directory, ".archive-sha256");
+        if (!File.Exists(Path.Combine(directory, "dacfxtool.dll"))
+            || !File.Exists(markerPath)
+            || !string.Equals(File.ReadAllText(markerPath), archiveHash, StringComparison.Ordinal))
+        {
+            return false;
         }
 
-        return fullPath;
+        return archive.Entries.Where(entry => !string.IsNullOrEmpty(entry.Name)).All(entry =>
+        {
+            if (!TryGetArchiveEntryPath(directory, entry.FullName, out var path))
+            {
+                return false;
+            }
+
+            var extracted = new FileInfo(path);
+            if (!extracted.Exists || extracted.Length != entry.Length)
+            {
+                return false;
+            }
+
+            return true;
+        });
+    }
+
+    private static bool TryGetArchiveEntryPath(string directory, string entryName, out string path)
+    {
+        var root = Path.GetFullPath(directory);
+        if (!root.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+            && !root.EndsWith(Path.AltDirectorySeparatorChar.ToString(), StringComparison.Ordinal))
+        {
+            root += Path.DirectorySeparatorChar;
+        }
+
+        path = Path.GetFullPath(Path.Combine(root, entryName));
+        return path.StartsWith(root, StringComparison.OrdinalIgnoreCase);
     }
 }

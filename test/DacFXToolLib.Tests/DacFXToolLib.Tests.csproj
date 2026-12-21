@@ -26,6 +26,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\DacFXTool\DacFXTool.csproj" />
     <ProjectReference Include="..\..\src\DacFXToolLib\DacFXToolLib.csproj" />
     <ProjectReference Include="..\..\src\Contracts\Contracts.csproj" />
   </ItemGroup>
