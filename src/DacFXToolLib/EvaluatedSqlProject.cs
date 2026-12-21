@@ -136,6 +136,23 @@ public sealed class EvaluatedSqlProject
         var deploymentScripts = ReadItemPaths(items, "PreDeploy")
             .Concat(ReadItemPaths(items, "PostDeploy"))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var schemaFiles = ReadItemPaths(items, "Content")
+            .Where(file => file.EndsWith(".sql", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+
+        try
+        {
+            StagedProjectComparison.GetSafeRelativePath(Path.GetPathRoot(directory)!, directory);
+            foreach (var file in deploymentScripts.Concat(schemaFiles))
+            {
+                StagedProjectComparison.GetSafeRelativePath(directory, file);
+            }
+        }
+        catch (InvalidOperationException exception)
+        {
+            throw new UnsupportedSqlProjectException(exception.Message);
+        }
+
         foreach (var deploymentScript in deploymentScripts)
         {
             if (!File.Exists(deploymentScript))
