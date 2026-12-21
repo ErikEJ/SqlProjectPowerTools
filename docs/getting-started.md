@@ -67,9 +67,9 @@ To use visual schema compare:
 4. Review the differences in the visual schema compare tool window
 5. For a supported database-to-project comparison, review **Project Files** and select **Apply to project**
 
-Project updates currently support simple `MSBuild.Sdk.SqlProj` projects in Visual Studio only, regardless of the project SDK version. Applying updates requires Windows and rejects modifications to hard-linked SQL files. Projects with references, SQLCMD variables, linked files, custom imports, explicit SQL item management, or other unsupported properties are blocked. A .NET SDK and the project SDK must be available to evaluate the project. Database settings are not applied.
+Project updates currently support simple `MSBuild.Sdk.SqlProj` projects in Visual Studio only. Projects with references, SQLCMD variables, linked files, custom imports, explicit SQL item management, or other unsupported properties are blocked. Database settings are not applied.
 
-Applying updates all displayed additions, changes, and deletions after confirmation; it can overwrite or delete local project changes and is not a three-way merge. Save open project and SQL documents when prompted. If the project or database changes after the preview, run the comparison again. Original files and a manifest are backed up outside the project, and the backup location is shown after applying. The database can still change after the final comparison, so the operation is not transactional with the database. Review the files and rebuild result before committing changes.
+Applying updates all displayed additions, changes, and deletions after confirmation; it can overwrite or delete local project changes and is not a three-way merge. Save open project and SQL documents when prompted. If the project or database changes after the preview, run the comparison again. Original files and a manifest are backed up outside the project, and the backup location is shown after applying. Review the files and rebuild result before committing changes.
 
 Project-to-database comparisons and other project types remain read-only.
 
