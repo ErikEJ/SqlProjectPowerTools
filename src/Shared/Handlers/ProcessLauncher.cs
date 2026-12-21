@@ -230,7 +230,7 @@ internal sealed class ProcessLauncher
             throw new InvalidOperationException($"Reverse engineer error: Unable to launch 'dotnet' version {version}. Do you have the runtime installed? Check with 'dotnet --list-runtimes'");
         }
 
-        var launchPath = DropNetCoreFiles();
+        var launchPath = await Task.Run(DropNetCoreFiles);
 
         var startInfo = new ProcessStartInfo
         {
@@ -276,54 +276,25 @@ internal sealed class ProcessLauncher
         var cacheRoot = Path.Combine(Path.GetTempPath(), toolFolder + archiveHash);
         using (var archive = ZipFile.OpenRead(zipPath))
         {
-            var publishDirectory = cacheRoot;
+            if (archive.Entries.Any(entry => !TryGetArchiveEntryPath(cacheRoot, entry.FullName, out _)))
+            {
+                throw new InvalidDataException("The CLI archive contains an invalid entry path.");
+            }
+
+            if (IsValidCache(cacheRoot, archive, archiveHash))
+            {
+                return Path.Combine(cacheRoot, exeName);
+            }
+
             if (Directory.Exists(cacheRoot))
             {
-                if (IsValidCache(cacheRoot, archive, archiveHash))
-                {
-                    return Path.Combine(cacheRoot, exeName);
-                }
-
-                publishDirectory = $"{cacheRoot}.recovered";
+                Directory.Delete(cacheRoot, true);
             }
 
-            if (Directory.Exists(publishDirectory))
-            {
-                if (IsValidCache(publishDirectory, archive, archiveHash))
-                {
-                    return Path.Combine(publishDirectory, exeName);
-                }
-
-                throw new InvalidOperationException("The extracted CLI cache is invalid and cannot be safely replaced.");
-            }
-
-            var extractionDirectory = Path.Combine(Path.GetTempPath(), $"{toolFolder}{archiveHash}.{Guid.NewGuid():N}.tmp");
-            Directory.CreateDirectory(extractionDirectory);
-            try
-            {
-                archive.ExtractToDirectory(extractionDirectory);
-                File.WriteAllText(Path.Combine(extractionDirectory, ".archive-sha256"), archiveHash);
-
-                try
-                {
-                    Directory.Move(extractionDirectory, publishDirectory);
-                }
-                catch (IOException) when (Directory.Exists(publishDirectory))
-                {
-                    if (IsValidCache(publishDirectory, archive, archiveHash))
-                    {
-                        return Path.Combine(publishDirectory, exeName);
-                    }
-
-                    throw new InvalidOperationException("The extracted CLI cache is invalid and cannot be safely replaced.");
-                }
-
-                return Path.Combine(publishDirectory, exeName);
-            }
-            finally
-            {
-                TryDeleteDirectory(extractionDirectory);
-            }
+            Directory.CreateDirectory(cacheRoot);
+            archive.ExtractToDirectory(cacheRoot);
+            File.WriteAllText(Path.Combine(cacheRoot, ".archive-sha256"), archiveHash);
+            return Path.Combine(cacheRoot, exeName);
         }
     }
 
@@ -350,12 +321,7 @@ internal sealed class ProcessLauncher
                 return false;
             }
 
-            using (var archivedFile = entry.Open())
-            using (var extractedFile = File.OpenRead(path))
-            using (var hash = SHA256.Create())
-            {
-                return hash.ComputeHash(archivedFile).SequenceEqual(hash.ComputeHash(extractedFile));
-            }
+            return true;
         });
     }
 
@@ -370,20 +336,5 @@ internal sealed class ProcessLauncher
 
         path = Path.GetFullPath(Path.Combine(root, entryName));
         return path.StartsWith(root, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static void TryDeleteDirectory(string directory)
-    {
-        try
-        {
-            if (Directory.Exists(directory))
-            {
-                Directory.Delete(directory, true);
-            }
-        }
-        catch
-        {
-            // Ignore
-        }
     }
 }
